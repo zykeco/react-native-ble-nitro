@@ -332,8 +332,27 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             return
         }
 
-        // Store disconnect callback in delegate
-        peripheralDelegates[deviceId]?.disconnectionCallback = callback
+        // Only a link this central made (didConnect or state restoration) produces the
+        // didDisconnectPeripheral that settles this call. A peripheral only the system holds connected
+        // (a getConnectedDevices() result), or an idle one seen earlier, would leave the callback
+        // waiting forever, so report it as not connected, like Android does without a client.
+        guard locallyConnectedPeripherals.contains(deviceId) else {
+            callback(false, libraryError(BleNitroLibraryErrorCode.deviceNotConnected, "Device not connected"))
+            return
+        }
+
+        // Keep the delegate that didDisconnectPeripheral settles through. A second disconnect() while
+        // the first is still in flight settles together with it instead of replacing it.
+        let delegate = peripheralDelegates[deviceId] ?? BlePeripheralDelegate(deviceId: deviceId, manager: self)
+        peripheralDelegates[deviceId] = delegate
+        if let previous = delegate.disconnectionCallback {
+            delegate.disconnectionCallback = { success, error in
+                previous(success, error)
+                callback(success, error)
+            }
+        } else {
+            delegate.disconnectionCallback = callback
+        }
 
         // Mark this as an intentional disconnection
         intentionalDisconnections.insert(deviceId)

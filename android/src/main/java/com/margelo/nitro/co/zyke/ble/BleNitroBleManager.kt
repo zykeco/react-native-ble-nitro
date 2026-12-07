@@ -97,6 +97,9 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
     private val gattClients = HashMap<String, GattClient>()
     // connect() calls that arrived while the client was disconnecting; they run after teardown.
     private val deferredConnects = HashMap<String, MutableList<DeferredConnect>>()
+    // Deferred connects whose teardown has finished but which have not been replayed yet. Kept
+    // visible so a disconnect() in that window still cancels them.
+    private val replayingConnects = HashMap<String, List<DeferredConnect>>()
     // If STATE_DISCONNECTED never arrives after disconnect(), tear down anyway after this long, so a
     // deferred reconnect cannot wait forever.
     private val teardownTimeoutMs = 3000L
@@ -543,6 +546,7 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             retireClientLocked(deviceId, gatt)
             cb = deviceCallbacks.remove(deviceId)
             deferred = deferredConnects.remove(deviceId) ?: emptyList()
+            if (deferred.isNotEmpty()) replayingConnects[deviceId] = deferred
         }
         releaseGattOperations(gatt)
 
@@ -560,7 +564,16 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             cb?.disconnectCallback?.invoke(deviceId, interrupted, if (interrupted) gattConnectionError(status, "Connection lost") else null)
         }
 
-        deferred.forEach { connect(deviceId, it.callback, it.disconnectCallback, it.autoConnectAndroid) }
+        // Replay under connectionLock (re-entrant; connect() opens its client under the same lock),
+        // so a disconnect() never falls between this teardown and the replacement client: before the
+        // replay it finds the connects in replayingConnects and cancels them, after it finds the new
+        // CONNECTING client and cancels that.
+        if (deferred.isNotEmpty()) {
+            synchronized(connectionLock) {
+                val replay = replayingConnects.remove(deviceId) ?: return@synchronized
+                replay.forEach { connect(deviceId, it.callback, it.disconnectCallback, it.autoConnectAndroid) }
+            }
+        }
     }
 
     /**
@@ -962,7 +975,12 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             var pendingDiscovery: ((Boolean, BLENativeError?) -> Unit)? = null
             var deferred: List<DeferredConnect> = emptyList()
             synchronized(connectionLock) {
-                val client = gattClients[deviceId] ?: return@synchronized
+                val client = gattClients[deviceId]
+                if (client == null) {
+                    // Teardown finished but its deferred connects are not replayed yet: cancel them.
+                    deferred = replayingConnects.remove(deviceId) ?: emptyList()
+                    return@synchronized
+                }
                 gatt = client.gatt
                 phaseBefore = client.phase
                 // connect() calls waiting for this teardown are cancelled by it.
@@ -981,13 +999,18 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
                     GattPhase.DISCONNECTING -> {}
                 }
             }
+            val cancelled = libraryError(BleNitroLibraryErrorCode.CONNECTION_CANCELLED, "Connection cancelled")
             val closingGatt = gatt
             if (closingGatt == null) {
-                callback(false, libraryError(BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED, "Device not connected"))
+                if (deferred.isNotEmpty()) {
+                    deferred.forEach { it.callback(false, deviceId, cancelled) }
+                    callback(true, null)
+                } else {
+                    callback(false, libraryError(BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED, "Device not connected"))
+                }
                 return
             }
 
-            val cancelled = libraryError(BleNitroLibraryErrorCode.CONNECTION_CANCELLED, "Connection cancelled")
             deferred.forEach { it.callback(false, deviceId, cancelled) }
             pendingConnect?.invoke(false, deviceId, cancelled)
             pendingDiscovery?.invoke(false, libraryError(BleNitroLibraryErrorCode.DISCONNECTED_DURING_OPERATION, "Disconnected before service discovery completed"))
