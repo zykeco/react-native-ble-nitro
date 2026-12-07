@@ -35,6 +35,10 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     private var discoveredPeripherals: [String: CBPeripheral] = [:]
     private var peripheralDelegates: [String: BlePeripheralDelegate] = [:]
     private var intentionalDisconnections: Set<String> = []
+    // Peripherals this central manager itself holds connected (didConnect, or restored connected by
+    // state restoration). connectedPeripherals also holds peripherals that getConnectedDevices()
+    // retrieved from the system; those must still be connected locally before use.
+    private var locallyConnectedPeripherals: Set<String> = []
     private var scanCallback: ((BLEDevice) -> Void)?
     private var stateChangeCallback: ((BLEState) -> Void)?
     private var isCurrentlyScanning = false
@@ -267,11 +271,10 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             return
         }
         
-        // Already connected at the OS level (a bonded peripheral iOS keeps connected, a getConnectedDevices
-        // result, a restored peripheral, or a live session of this app): adopt it. Without a delegate,
-        // discovery, reads, writes and notifications fail. Keep an existing delegate so running
-        // subscriptions keep their callbacks.
-        if peripheral.state == .connected {
+        // Already connected by this central (a live session, or restored by state restoration): keep
+        // the existing delegate so running subscriptions keep their callbacks, register onDisconnect
+        // (keeping the current one when none is passed) and resolve.
+        if peripheral.state == .connected && locallyConnectedPeripherals.contains(deviceId) {
             let delegate = peripheralDelegates[deviceId] ?? BlePeripheralDelegate(deviceId: deviceId, manager: self)
             delegate.disconnectEventCallback = disconnectCallback ?? delegate.disconnectEventCallback
             peripheralDelegates[deviceId] = delegate
@@ -280,14 +283,25 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             callback(true, deviceId, nil)
             return
         }
-        
-        // Store connection callback and disconnect callback
-        let delegate = BlePeripheralDelegate(deviceId: deviceId, manager: self)
-        delegate.connectionCallback = callback
-        delegate.disconnectEventCallback = disconnectCallback
+
+        // Otherwise connect locally and settle through didConnect / didFailToConnect. This covers a
+        // peripheral only the system holds connected (a bonded peripheral iOS keeps connected after the
+        // app disconnects, a getConnectedDevices() result): Apple requires connect(_:options:) before
+        // using it, and it is what makes didDisconnectPeripheral (onDisconnect, disconnect()) reliable.
+        // A connect already in flight is joined instead of dropped, so both callers settle together.
+        let delegate = peripheralDelegates[deviceId] ?? BlePeripheralDelegate(deviceId: deviceId, manager: self)
+        if let pending = delegate.connectionCallback {
+            delegate.connectionCallback = { success, id, error in
+                pending(success, id, error)
+                callback(success, id, error)
+            }
+        } else {
+            delegate.connectionCallback = callback
+        }
+        delegate.disconnectEventCallback = disconnectCallback ?? delegate.disconnectEventCallback
         peripheralDelegates[deviceId] = delegate
         peripheral.delegate = delegate
-        
+
         // Connect to peripheral
         centralManager.connect(peripheral, options: nil)
     }
@@ -657,6 +671,7 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
                 discoveredPeripherals[deviceId] = peripheral
                 if peripheral.state == .connected {
                     connectedPeripherals[deviceId] = peripheral
+                    locallyConnectedPeripherals.insert(deviceId)
                 }
                 
                 // Create BLE device for the callback
@@ -727,7 +742,8 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     internal func handleDeviceConnected(_ peripheral: CBPeripheral) {
         let deviceId = peripheral.identifier.uuidString
         connectedPeripherals[deviceId] = peripheral
-        
+        locallyConnectedPeripherals.insert(deviceId)
+
         if let delegate = peripheralDelegates[deviceId] {
             delegate.connectionCallback?(true, deviceId, nil)
             delegate.connectionCallback = nil
@@ -750,7 +766,8 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     internal func handleDeviceDisconnected(_ peripheral: CBPeripheral, error: Error?) {
         let deviceId = peripheral.identifier.uuidString
         connectedPeripherals.removeValue(forKey: deviceId)
-        
+        locallyConnectedPeripherals.remove(deviceId)
+
         // Determine if this was an intentional or interrupted disconnection
         let wasIntentional = intentionalDisconnections.contains(deviceId)
         let interrupted = !wasIntentional
