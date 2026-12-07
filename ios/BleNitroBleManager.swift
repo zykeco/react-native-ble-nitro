@@ -318,8 +318,18 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         // system holds connected reads .connected while this app's local connect is still pending.
         // didConnect / didFailToConnect clear connectionCallback, so non-nil means pending.
         if let delegate = peripheralDelegates[deviceId], let pendingConnect = delegate.connectionCallback {
+            // Retire the attempt and settle both calls now, like Android does for a client that is
+            // still connecting. CoreBluetooth does not reliably report a cancelled pending connect, so
+            // waiting for didDisconnectPeripheral could leave this disconnect() hanging. Removing the
+            // delegate means a late event for the attempt fires no onDisconnect for a link that never
+            // existed. No intentionalDisconnections entry: if no event comes, a stale entry would mark
+            // the next real link loss as intentional.
             delegate.connectionCallback = nil
+            peripheralDelegates.removeValue(forKey: deviceId)
+            centralManager.cancelPeripheralConnection(peripheral)
             pendingConnect(false, "", libraryError(BleNitroLibraryErrorCode.connectionCancelled, "Connection cancelled"))
+            callback(true, nil)
+            return
         }
 
         // Store disconnect callback in delegate
@@ -768,6 +778,12 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     
     internal func handleDeviceDisconnected(_ peripheral: CBPeripheral, error: Error?) {
         let deviceId = peripheral.identifier.uuidString
+        // A connect is pending, so this app holds no link to lose: the event is a late echo of a
+        // pending connect that disconnect() cancelled, and a retry connect() is already waiting.
+        // Leave its delegate alone so the retry still settles through didConnect / didFailToConnect.
+        if peripheralDelegates[deviceId]?.connectionCallback != nil {
+            return
+        }
         connectedPeripherals.removeValue(forKey: deviceId)
         locallyConnectedPeripherals.remove(deviceId)
 
