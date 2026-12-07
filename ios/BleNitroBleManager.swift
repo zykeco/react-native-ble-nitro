@@ -51,6 +51,18 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     private var isCurrentlyScanning = false
     private var currentScanFilter: ScanFilter?
     private var centralManagerDelegate: BleCentralManagerDelegate!
+
+    // One serial queue owns all of this manager's mutable state (the peripheral maps and sets above,
+    // the peripheral delegates' callback maps, scan and state callbacks, the central manager).
+    // CoreBluetooth delivers central and peripheral delegate callbacks on it (setupCentralManager),
+    // and every entry point Nitro calls on the JS thread runs its work on it: callback-based ones
+    // asynchronously (onBleQueue), value-returning ones synchronously (onBleQueueSync).
+    //
+    // onBleQueueSync never deadlocks with the JS thread: nothing on this queue waits for JS or for
+    // the main thread. Nitro invokes void JS callbacks from native threads asynchronously
+    // (AsyncJSCallback.callAndForget -> Dispatcher.runAsync), and this queue never calls main.sync.
+    private let bleQueue = DispatchQueue(label: "co.zyke.ble.nitro.manager")
+    private let bleQueueKey = DispatchSpecificKey<Void>()
     private let lazyInitEnabled: Bool
     private var isCentralManagerInitialized = false
     
@@ -66,12 +78,36 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         self.restoreStateCallback = restoreStateCallback
         self.lazyInitEnabled = Bundle.main.object(forInfoDictionaryKey: "BLENitroLazyInit") as? Bool ?? false
         super.init()
+        bleQueue.setSpecific(key: bleQueueKey, value: ())
         if lazyInitEnabled && restoreStateIdentifier != nil {
             print("[BleNitro] Warning: lazyInit is enabled with restoreStateIdentifier. State restoration will be delayed until first BLE API call.")
         }
         if !lazyInitEnabled {
-            setupCentralManager()
+            ensureCentralManager()
         }
+    }
+
+    private var isOnBleQueue: Bool {
+        return DispatchQueue.getSpecific(key: bleQueueKey) != nil
+    }
+
+    // Runs work on bleQueue: inline when already there (a delegate callback, a replayed connect),
+    // otherwise asynchronously. Calls from one thread keep their order. For entry points that settle
+    // through callbacks, so running later changes nothing for the caller.
+    private func onBleQueue(_ work: @escaping () -> Void) {
+        if isOnBleQueue {
+            work()
+        } else {
+            bleQueue.async(execute: work)
+        }
+    }
+
+    // Runs work on bleQueue and returns its result: inline when already there, otherwise sync.
+    private func onBleQueueSync<T>(_ work: () -> T) -> T {
+        if isOnBleQueue {
+            return work()
+        }
+        return bleQueue.sync(execute: work)
     }
     
     private func setupCentralManager() {
@@ -88,20 +124,16 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             options[CBCentralManagerOptionRestoreIdentifierKey] = identifier
         }
 
-        centralManager = CBCentralManager(delegate: centralManagerDelegate, queue: DispatchQueue.main, options: options.isEmpty ? nil : options)
+        centralManager = CBCentralManager(delegate: centralManagerDelegate, queue: bleQueue, options: options.isEmpty ? nil : options)
         isCentralManagerInitialized = true
     }
 
     // MARK: - Thread-Safe Lazy Initialization
+    // The check and the setup run on bleQueue, so two first calls cannot both create a manager.
     private func ensureCentralManager() {
-        guard !isCentralManagerInitialized else { return }
-        if Thread.isMainThread {
+        onBleQueueSync {
+            guard !isCentralManagerInitialized else { return }
             setupCentralManager()
-        } else {
-            DispatchQueue.main.sync {
-                guard !self.isCentralManagerInitialized else { return }
-                self.setupCentralManager()
-            }
         }
     }
 
@@ -114,8 +146,7 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     // MARK: - State Management
     public func state() throws -> BLEState {
         ensureCentralManager()
-        let bleState = mapCBManagerStateToBLEState(centralManager.state)
-        return bleState
+        return onBleQueueSync { mapCBManagerStateToBLEState(centralManager.state) }
     }
     
     public func requestBluetoothEnable(callback: @escaping (Bool, BLENativeError?) -> Void) throws {
@@ -128,25 +159,31 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         stateCallback: @escaping (BLEState) -> Void
     ) throws -> OperationResult {
         ensureCentralManager()
-        self.stateChangeCallback = stateCallback
+        onBleQueueSync { self.stateChangeCallback = stateCallback }
         return OperationResult(success: true, error: nil)
     }
 
     public func unsubscribeFromStateChange() throws -> OperationResult {
-        self.stateChangeCallback = nil
+        onBleQueueSync { self.stateChangeCallback = nil }
         return OperationResult(success: true, error: nil)
     }
     
     // MARK: - Restore State Management
     public func setRestoreStateCallback(callback: @escaping ([BLEDevice]) -> Void) throws {
-        // Set both static and instance variables
-        BleNitroBleManager.globalRestoreStateCallback = callback
-        self.restoreStateCallback = callback
+        // Set both static and instance variables. willRestoreState reads them on bleQueue.
+        onBleQueueSync {
+            BleNitroBleManager.globalRestoreStateCallback = callback
+            self.restoreStateCallback = callback
+        }
     }
     
     // MARK: - Scanning Operations
     public func startScan(filter: ScanFilter, callback: @escaping (Variant_NullType_BLEDevice?, BLENativeError?) -> Void) throws {
         ensureCentralManager()
+        onBleQueue { [self] in startScanOnQueue(filter: filter, callback: callback) }
+    }
+
+    private func startScanOnQueue(filter: ScanFilter, callback: @escaping (Variant_NullType_BLEDevice?, BLENativeError?) -> Void) {
         guard centralManager.state == .poweredOn else {
             // Reported through the callback rather than thrown, so JS receives a
             // structured error like every other scan failure.
@@ -179,21 +216,27 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     
     public func stopScan() throws -> Bool {
         ensureCentralManager()
-        centralManager.stopScan()
-        isCurrentlyScanning = false
-        scanCallback = nil
-        currentScanFilter = nil
-        // Keep discovered peripherals for potential connections
-        return true
+        return onBleQueueSync {
+            centralManager.stopScan()
+            isCurrentlyScanning = false
+            scanCallback = nil
+            currentScanFilter = nil
+            // Keep discovered peripherals for potential connections
+            return true
+        }
     }
     
     public func isScanning() throws -> Bool {
-        return isCurrentlyScanning
+        return onBleQueueSync { isCurrentlyScanning }
     }
     
     // MARK: - Device Discovery
     public func getConnectedDevices(services: [String]) throws -> [BLEDevice] {
         ensureCentralManager()
+        return onBleQueueSync { getConnectedDevicesOnQueue(services: services) }
+    }
+
+    private func getConnectedDevicesOnQueue(services: [String]) -> [BLEDevice] {
         var connectedDevices: [BLEDevice] = []
         
         // First check our tracked connected peripherals
@@ -270,28 +313,18 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     }
     
     // MARK: - Connection Management
-    // CoreBluetooth delivers connection events on the main queue (setupCentralManager), while Nitro
-    // calls connect() / disconnect() on the JS thread. Run their work on the main queue too, so it
-    // never interleaves with didConnect / didFailToConnect / didDisconnectPeripheral: a check-then-act
-    // such as deferring a connect behind a teardown, or cancelling a pending connect, cannot be split
-    // by a delegate callback. Both settle through callbacks, so running later changes nothing for the
-    // caller, and calls from one thread keep their order.
-    private func onCentralQueue(_ work: @escaping () -> Void) {
-        if Thread.isMainThread {
-            work()
-        } else {
-            DispatchQueue.main.async(execute: work)
-        }
-    }
+    // connect() / disconnect() run on bleQueue like everything else, so a check-then-act such as
+    // deferring a connect behind a teardown, or cancelling a pending connect, cannot be split by
+    // didConnect / didFailToConnect / didDisconnectPeripheral.
 
     public func connect(deviceId: String, callback: @escaping (Bool, String, BLENativeError?) -> Void, disconnectCallback: ((String, Bool, BLENativeError?) -> Void)?, autoConnectAndroid: Bool?) throws {
         ensureCentralManager()
-        onCentralQueue {
+        onBleQueue {
             self.startConnect(deviceId: deviceId, callback: callback, disconnectCallback: disconnectCallback)
         }
     }
 
-    // Runs on the main queue (onCentralQueue).
+    // Runs on bleQueue.
     private func startConnect(deviceId: String, callback: @escaping (Bool, String, BLENativeError?) -> Void, disconnectCallback: ((String, Bool, BLENativeError?) -> Void)?) {
         // Find peripheral by identifier
         guard let peripheral = findPeripheral(by: deviceId) else {
@@ -344,12 +377,12 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     
     public func disconnect(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) throws {
         ensureCentralManager()
-        onCentralQueue {
+        onBleQueue {
             self.startDisconnect(deviceId: deviceId, callback: callback)
         }
     }
 
-    // Runs on the main queue (onCentralQueue).
+    // Runs on bleQueue.
     private func startDisconnect(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) {
         guard let peripheral = connectedPeripherals[deviceId] ?? findPeripheral(by: deviceId) else {
             // An unknown peripheral cannot be connected; same code as Android.
@@ -410,19 +443,22 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     }
     
     public func isConnected(deviceId: String) throws -> Bool {
-        if let peripheral = connectedPeripherals[deviceId] {
-            return peripheral.state == .connected
-        } else {
-            return false
+        return onBleQueueSync {
+            if let peripheral = connectedPeripherals[deviceId] {
+                return peripheral.state == .connected
+            } else {
+                return false
+            }
         }
     }
     
     public func requestMTU(deviceId: String, mtu: Double) throws -> Double {
-        guard let peripheral = connectedPeripherals[deviceId] else {
-            return Double(-1)
+        return onBleQueueSync {
+            guard let peripheral = connectedPeripherals[deviceId] else {
+                return Double(-1)
+            }
+            return Double(peripheral.maximumWriteValueLength(for: .withoutResponse))
         }
-        
-        return Double(peripheral.maximumWriteValueLength(for: .withoutResponse))
     }
 
     public func requestConnectionPriority(deviceId: String, androidConnectionPriority: AndroidConnectionPriority) throws -> Bool {
@@ -430,6 +466,10 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     }
     
     public func readRSSI(deviceId: String, callback: @escaping (Bool, Double, BLENativeError?) -> Void) throws {
+        onBleQueue { [self] in readRSSIOnQueue(deviceId: deviceId, callback: callback) }
+    }
+
+    private func readRSSIOnQueue(deviceId: String, callback: @escaping (Bool, Double, BLENativeError?) -> Void) {
         guard let peripheral = connectedPeripherals[deviceId] else {
             callback(false, 0.0, libraryError(BleNitroLibraryErrorCode.deviceNotConnected, "Device not connected"))
             return
@@ -450,6 +490,10 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     
     // MARK: - Service Discovery
     public func discoverServices(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) throws {
+        onBleQueue { [self] in discoverServicesOnQueue(deviceId: deviceId, callback: callback) }
+    }
+
+    private func discoverServicesOnQueue(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) {
         guard let peripheral = connectedPeripherals[deviceId] else {
             callback(false, libraryError(BleNitroLibraryErrorCode.deviceNotConnected, "Peripheral not connected"))
             return
@@ -472,6 +516,10 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     }
 
     public func discoverServicesWithCharacteristics(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) throws {
+        onBleQueue { [self] in discoverServicesWithCharacteristicsOnQueue(deviceId: deviceId, callback: callback) }
+    }
+
+    private func discoverServicesWithCharacteristicsOnQueue(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) {
         guard let peripheral = connectedPeripherals[deviceId] else {
             callback(false, libraryError(BleNitroLibraryErrorCode.deviceNotConnected, "Peripheral not connected"))
             return
@@ -500,30 +548,31 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     }
     
     public func getServices(deviceId: String) throws -> [String] {
-        guard let peripheral = connectedPeripherals[deviceId] else {
-            return []
+        return onBleQueueSync {
+            guard let peripheral = connectedPeripherals[deviceId] else {
+                return []
+            }
+            return peripheral.services?.map { $0.uuid.uuidString } ?? []
         }
-        
-        let serviceUUIDs = peripheral.services?.map { $0.uuid.uuidString } ?? []
-        return serviceUUIDs
     }
     
     public func getCharacteristics(
         deviceId: String,
         serviceId: String
     ) throws -> [String] {
-        guard let peripheral = connectedPeripherals[deviceId] else {
-            return []
+        return onBleQueueSync {
+            guard let peripheral = connectedPeripherals[deviceId] else {
+                return []
+            }
+            
+            // Find service using CBUUID comparison
+            let serviceUUID = CBUUID(string: serviceId)
+            guard let service = peripheral.services?.first(where: { $0.uuid == serviceUUID }) else {
+                return []
+            }
+            
+            return service.characteristics?.map { $0.uuid.uuidString } ?? []
         }
-        
-        // Find service using CBUUID comparison
-        let serviceUUID = CBUUID(string: serviceId)
-        guard let service = peripheral.services?.first(where: { $0.uuid == serviceUUID }) else {
-            return []
-        }
-        
-        let characteristicUUIDs = service.characteristics?.map { $0.uuid.uuidString } ?? []
-        return characteristicUUIDs
     }
     
     // MARK: - Characteristic Operations
@@ -533,6 +582,17 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         characteristicId: String,
         callback: @escaping (Bool, ArrayBuffer, BLENativeError?) -> Void
     ) throws {
+        onBleQueue { [self] in
+            readCharacteristicOnQueue(deviceId: deviceId, serviceId: serviceId, characteristicId: characteristicId, callback: callback)
+        }
+    }
+
+    private func readCharacteristicOnQueue(
+        deviceId: String,
+        serviceId: String,
+        characteristicId: String,
+        callback: @escaping (Bool, ArrayBuffer, BLENativeError?) -> Void
+    ) {
         guard let characteristic = findCharacteristic(deviceId: deviceId, serviceId: serviceId, characteristicId: characteristicId) else {
             do {
                 let emptyData = Data(capacity: 0)
@@ -573,13 +633,28 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         withResponse: Bool,
         callback: @escaping (Bool, ArrayBuffer, BLENativeError?) -> Void
     ) throws {
+        // Copy the bytes on the calling thread: an ArrayBuffer from JS is not owned by native code
+        // and must not be read later or on another thread.
+        let writeData = data.toData(copyIfNeeded: true)
+        onBleQueue { [self] in
+            writeCharacteristicOnQueue(deviceId: deviceId, serviceId: serviceId, characteristicId: characteristicId, writeData: writeData, withResponse: withResponse, callback: callback)
+        }
+    }
+
+    private func writeCharacteristicOnQueue(
+        deviceId: String,
+        serviceId: String,
+        characteristicId: String,
+        writeData: Data,
+        withResponse: Bool,
+        callback: @escaping (Bool, ArrayBuffer, BLENativeError?) -> Void
+    ) {
         guard let characteristic = findCharacteristic(deviceId: deviceId, serviceId: serviceId, characteristicId: characteristicId) else {
             let emptyBuffer = try! ArrayBuffer.copy(data: Data())
             callback(false, emptyBuffer, characteristicLookupError(deviceId: deviceId, serviceId: serviceId))
             return
         }
         
-        let writeData = data.toData(copyIfNeeded: true)
         let writeType: CBCharacteristicWriteType = withResponse ? .withResponse : .withoutResponse
         
         if withResponse {
@@ -609,6 +684,18 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         updateCallback: @escaping (String, ArrayBuffer) -> Void,
         completionCallback: @escaping (Bool, BLENativeError?) -> Void
     ) throws {
+        onBleQueue { [self] in
+            subscribeToCharacteristicOnQueue(deviceId: deviceId, serviceId: serviceId, characteristicId: characteristicId, updateCallback: updateCallback, completionCallback: completionCallback)
+        }
+    }
+
+    private func subscribeToCharacteristicOnQueue(
+        deviceId: String,
+        serviceId: String,
+        characteristicId: String,
+        updateCallback: @escaping (String, ArrayBuffer) -> Void,
+        completionCallback: @escaping (Bool, BLENativeError?) -> Void
+    ) {
         guard let characteristic = findCharacteristic(deviceId: deviceId, serviceId: serviceId, characteristicId: characteristicId) else {
             completionCallback(false, characteristicLookupError(deviceId: deviceId, serviceId: serviceId))
             return
@@ -632,6 +719,17 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         characteristicId: String,
         callback: @escaping (Bool, BLENativeError?) -> Void
     ) throws {
+        onBleQueue { [self] in
+            unsubscribeFromCharacteristicOnQueue(deviceId: deviceId, serviceId: serviceId, characteristicId: characteristicId, callback: callback)
+        }
+    }
+
+    private func unsubscribeFromCharacteristicOnQueue(
+        deviceId: String,
+        serviceId: String,
+        characteristicId: String,
+        callback: @escaping (Bool, BLENativeError?) -> Void
+    ) {
         guard let characteristic = findCharacteristic(deviceId: deviceId, serviceId: serviceId, characteristicId: characteristicId) else {
             callback(false, characteristicLookupError(deviceId: deviceId, serviceId: serviceId))
             return
@@ -656,14 +754,16 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         serviceId: String,
         characteristicId: String
     ) throws -> Bool {
-        guard let characteristic = findCharacteristic(
-            deviceId: deviceId,
-            serviceId: serviceId,
-            characteristicId: characteristicId
-        ) else {
-            return false
+        return onBleQueueSync {
+            guard let characteristic = findCharacteristic(
+                deviceId: deviceId,
+                serviceId: serviceId,
+                characteristicId: characteristicId
+            ) else {
+                return false
+            }
+            return characteristic.isNotifying
         }
-        return characteristic.isNotifying
     }
 
     // MARK: - Helper Methods
