@@ -6,11 +6,6 @@
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
-    "splash": {
-      "image": "./assets/splash-icon.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#ffffff"
-    },
     "ios": {
       "supportsTablet": true,
       "appleTeamId": "28B54UJ28M",
@@ -24,7 +19,18 @@
       "package": "co.zyke.blenitroexample"
     },
     "plugins": [
-      ["expo-dev-client"],
+      [
+        "expo-dev-client"
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "resizeMode": "contain",
+          "backgroundColor": "#ffffff",
+          "imageWidth": 200
+        }
+      ],
       [
         "react-native-ble-nitro",
         {
@@ -36,7 +42,8 @@
           "neverForLocation": true,
           "androidAdvertisingEnabled": false
         }
-      ]
+      ],
+      "expo-status-bar"
     ],
     "extra": {
       "eas": {

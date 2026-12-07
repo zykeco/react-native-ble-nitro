@@ -9,19 +9,20 @@
     "web": "expo start --web"
   },
   "dependencies": {
-    "expo": "^55.0.4",
-    "expo-dev-client": "~55.0.32",
-    "expo-status-bar": "~55.0.4",
-    "react": "19.2.0",
-    "react-native": "0.83.2",
-    "react-native-ble-nitro": "file:../react-native-ble-nitro-1.13.0.tgz",
-    "react-native-nitro-modules": "^0.35.0",
-    "react-native-safe-area-context": "~5.6.2"
+    "expo": "^58.1.1",
+    "expo-dev-client": "~58.0.22",
+    "expo-splash-screen": "~58.0.15",
+    "expo-status-bar": "~58.0.5",
+    "react": "19.3.0",
+    "react-native": "0.88.1",
+    "react-native-ble-nitro": "file:../react-native-ble-nitro-1.16.3.tgz",
+    "react-native-nitro-modules": "^0.37.1",
+    "react-native-safe-area-context": "~5.11.1"
   },
   "devDependencies": {
-    "@babel/core": "^7.28.6",
-    "@types/react": "~19.2.10",
-    "typescript": "~5.9.2"
+    "@babel/core": "^7.29.7",
+    "@types/react": "~19.3.0",
+    "typescript": "~6.0.3"
   },
   "private": true
 }
