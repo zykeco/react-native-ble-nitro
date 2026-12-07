@@ -769,6 +769,23 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
                 return
             }
             
+            // Already connected through a GATT client of this app: adopt it instead of opening a
+            // second one (the old BluetoothGatt would leak and count against the GATT client limit).
+            // Keep subscriptions and pending discovery; replace onDisconnect only when one is passed.
+            // A device connected only at the system level has no GATT of ours and connects below.
+            if (connectedDevices[deviceId] != null && isConnected(deviceId)) {
+                deviceCallbacks.compute(deviceId) { _, existing ->
+                    existing?.let {
+                        it.copy(
+                            connectCallback = null,
+                            disconnectCallback = disconnectCallback ?: it.disconnectCallback
+                        )
+                    } ?: DeviceCallbacks(disconnectCallback = disconnectCallback)
+                }
+                callback(true, deviceId, null)
+                return
+            }
+
             // Store callbacks for this device
             deviceCallbacks[deviceId] = DeviceCallbacks(
                 connectCallback = callback,

@@ -267,8 +267,16 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             return
         }
         
-        // Check if already connected
+        // Already connected at the OS level (a bonded peripheral iOS keeps connected, a getConnectedDevices
+        // result, a restored peripheral, or a live session of this app): adopt it. Without a delegate,
+        // discovery, reads, writes and notifications fail. Keep an existing delegate so running
+        // subscriptions keep their callbacks.
         if peripheral.state == .connected {
+            let delegate = peripheralDelegates[deviceId] ?? BlePeripheralDelegate(deviceId: deviceId, manager: self)
+            delegate.disconnectEventCallback = disconnectCallback ?? delegate.disconnectEventCallback
+            peripheralDelegates[deviceId] = delegate
+            peripheral.delegate = delegate
+            connectedPeripherals[deviceId] = peripheral
             callback(true, deviceId, nil)
             return
         }
