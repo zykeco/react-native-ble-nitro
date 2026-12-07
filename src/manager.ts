@@ -194,6 +194,11 @@ export class BleNitroManager {
 
   private Instance: NativeBleNitro;
 
+  // Native connect() calls that have not settled yet, counted per device (connects to the same
+  // device join natively, so each settles separately). disconnect() reads this to reach native
+  // and cancel a pending connect, which isConnected() does not report.
+  private _pendingConnects = new Map<string, number>();
+
   constructor(options?: BleNitroManagerOptions) {
     this._restoredStateCallback = options?.onRestoredState ?? null;
     this._restoreStateIdentifier = options?.restoreIdentifier ?? null;
@@ -356,24 +361,50 @@ export class BleNitroManager {
     autoConnectAndroid?: boolean,
   ): Promise<string> {
     return new Promise((resolve, reject) => {
-      // Always go through native, even when the device is already connected: native connect is the
-      // only place that adopts a peripheral the OS holds connected (installing its delegate on iOS)
-      // and registers onDisconnect.
-      this.Instance.connect(
-        deviceId,
-        (success: boolean, connectedDeviceId: string, error?: BLENativeError) => {
-          if (success) {
-            resolve(connectedDeviceId);
-          } else {
-            reject(toBleErrorOrUnknown(error, 'connect'));
-          }
-        },
-        onDisconnect ? (deviceId: string, interrupted: boolean, error?: BLENativeError) => {
-          onDisconnect(deviceId, interrupted, error ? toBleError(error) : undefined);
-        } : undefined,
-        autoConnectAndroid ?? false,
-      );
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        this.endPendingConnect(deviceId);
+      };
+      this.beginPendingConnect(deviceId);
+      try {
+        // Always go through native, even when the device is already connected: native connect is the
+        // only place that adopts a peripheral the OS holds connected (installing its delegate on iOS)
+        // and registers onDisconnect.
+        this.Instance.connect(
+          deviceId,
+          (success: boolean, connectedDeviceId: string, error?: BLENativeError) => {
+            settle();
+            if (success) {
+              resolve(connectedDeviceId);
+            } else {
+              reject(toBleErrorOrUnknown(error, 'connect'));
+            }
+          },
+          onDisconnect ? (deviceId: string, interrupted: boolean, error?: BLENativeError) => {
+            onDisconnect(deviceId, interrupted, error ? toBleError(error) : undefined);
+          } : undefined,
+          autoConnectAndroid ?? false,
+        );
+      } catch (error) {
+        settle();
+        throw error;
+      }
     });
+  }
+
+  private beginPendingConnect(deviceId: string): void {
+    this._pendingConnects.set(deviceId, (this._pendingConnects.get(deviceId) ?? 0) + 1);
+  }
+
+  private endPendingConnect(deviceId: string): void {
+    const count = this._pendingConnects.get(deviceId) ?? 0;
+    if (count <= 1) {
+      this._pendingConnects.delete(deviceId);
+    } else {
+      this._pendingConnects.set(deviceId, count - 1);
+    }
   }
 
   /**
@@ -415,14 +446,20 @@ export class BleNitroManager {
   }
 
   /**
-   * Disconnect from a Bluetooth device
+   * Disconnect from a Bluetooth device.
+   *
+   * Also cancels a `connect()` to this device that is still pending: that connect rejects with
+   * `CONNECTION_CANCELLED`. Resolves at once for a device that is neither connected nor connecting.
    * @param deviceId ID of the device to disconnect from
    * @returns Promise resolving with devices uuid or mac address when disconnected
    */
   public disconnect(deviceId: string): Promise<string> {
     return new Promise((resolve, reject) => {
-      // Check if already disconnected
-      if (!this.isConnected(deviceId)) {
+      // Already disconnected and no connect pending: nothing to do. Native is skipped here because
+      // iOS disconnect() on a known but idle peripheral never calls back. A pending connect is not
+      // reported by isConnected() (Android reads the system link, iOS records the peripheral only
+      // on didConnect), so it is checked separately.
+      if (!this.isConnected(deviceId) && !this._pendingConnects.has(deviceId)) {
         resolve(deviceId);
         return;
       }
@@ -430,7 +467,9 @@ export class BleNitroManager {
       this.Instance.disconnect(
         deviceId,
         (success: boolean, error?: BLENativeError) => {
-          if (success) {
+          // The device may have disconnected, or its connect failed, after the check above. Native
+          // then reports deviceNotConnected, which keeps the "already disconnected resolves" contract.
+          if (success || error?.libraryCode === BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED) {
             resolve(deviceId);
           } else {
             reject(toBleErrorOrUnknown(error, 'disconnect'));
