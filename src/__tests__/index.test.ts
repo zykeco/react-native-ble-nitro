@@ -176,6 +176,76 @@ describe('BleNitro', () => {
     expect(result).toBe(deviceId);
   });
 
+  describe('on a device that is already connected', () => {
+    beforeEach(() => {
+      mockNative.isConnected.mockReturnValue(true);
+    });
+
+    afterEach(() => {
+      mockNative.isConnected.mockReset();
+      mockNative.connect.mockReset();
+    });
+
+    test('connect still calls native connect and resolves with its result', async () => {
+      mockNative.connect.mockImplementation((id: string, callback: (success: boolean, deviceId: string, error?: BLENativeError) => void) => {
+        callback(true, id, undefined);
+      });
+
+      const result = await BleManager.connect('device-already-connected');
+
+      expect(mockNative.connect).toHaveBeenCalledTimes(1);
+      expect(mockNative.connect).toHaveBeenCalledWith('device-already-connected', expect.any(Function), undefined, false);
+      expect(result).toBe('device-already-connected');
+    });
+
+    test('connect rejects when native adoption fails', async () => {
+      mockNative.connect.mockImplementation((_id: string, callback: (success: boolean, deviceId: string, error?: BLENativeError) => void) => {
+        callback(false, '', libraryError(BleNitroLibraryErrorCode.DEVICE_NOT_FOUND, 'Peripheral not found'));
+      });
+
+      const rejection = await BleManager.connect('device-already-connected').catch(e => e);
+
+      expect(rejection).toBeInstanceOf(BleNitroError);
+    });
+
+    test('connect registers onDisconnect with native', async () => {
+      let nativeDisconnect: ((deviceId: string, interrupted: boolean, error?: BLENativeError) => void) | undefined;
+      mockNative.connect.mockImplementation((id: string, callback: (success: boolean, deviceId: string, error?: BLENativeError) => void, disconnectCallback?: (deviceId: string, interrupted: boolean, error?: BLENativeError) => void) => {
+        nativeDisconnect = disconnectCallback;
+        callback(true, id, undefined);
+      });
+      const onDisconnect = jest.fn();
+
+      await BleManager.connect('device-already-connected', onDisconnect);
+
+      expect(nativeDisconnect).toEqual(expect.any(Function));
+      nativeDisconnect?.('device-already-connected', true, platformError('CBErrorDomain', 6, 'The connection has timed out unexpectedly.'));
+      expect(onDisconnect).toHaveBeenCalledTimes(1);
+      const [deviceId, interrupted, error] = onDisconnect.mock.calls[0];
+      expect(deviceId).toBe('device-already-connected');
+      expect(interrupted).toBe(true);
+      expect(error).toBeInstanceOf(BlePlatformError);
+      expect(error).toMatchObject(platformError('CBErrorDomain', 6, 'The connection has timed out unexpectedly.'));
+    });
+
+    test('findAndConnect connects through native without scanning', async () => {
+      let nativeDisconnect: ((deviceId: string, interrupted: boolean, error?: BLENativeError) => void) | undefined;
+      mockNative.connect.mockImplementation((id: string, callback: (success: boolean, deviceId: string, error?: BLENativeError) => void, disconnectCallback?: (deviceId: string, interrupted: boolean, error?: BLENativeError) => void) => {
+        nativeDisconnect = disconnectCallback;
+        callback(true, id, undefined);
+      });
+      const onDisconnect = jest.fn();
+
+      const result = await BleManager.findAndConnect('device-already-connected', { onDisconnect, autoConnectAndroid: true });
+
+      expect(result).toBe('device-already-connected');
+      expect(mockNative.startScan).not.toHaveBeenCalled();
+      expect(mockNative.connect).toHaveBeenCalledWith('device-already-connected', expect.any(Function), expect.any(Function), true);
+      nativeDisconnect?.('device-already-connected', false);
+      expect(onDisconnect).toHaveBeenCalledWith('device-already-connected', false, undefined);
+    });
+  });
+
   test('requestConnectionPriority delegates to native with mapped priority', () => {
     mockNative.requestConnectionPriority.mockReturnValueOnce(true);
 

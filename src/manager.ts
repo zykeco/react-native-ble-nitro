@@ -341,7 +341,11 @@ export class BleNitroManager {
   }
 
   /**
-   * Connect to a Bluetooth device
+   * Connect to a Bluetooth device.
+   *
+   * Calling this on a device that is already connected (including one returned by
+   * `getConnectedDevices()`) adopts it: it resolves, makes the device usable for GATT operations,
+   * and registers `onDisconnect` (an existing callback is kept when none is passed).
    * @param deviceId ID of the device to connect to
    * @param onDisconnect Optional callback for disconnect events
    * @returns Promise resolving deviceId when connected
@@ -352,12 +356,9 @@ export class BleNitroManager {
     autoConnectAndroid?: boolean,
   ): Promise<string> {
     return new Promise((resolve, reject) => {
-      // Check if already connected
-      if (this.isConnected(deviceId)) {
-        resolve(deviceId);
-        return;
-      }
-
+      // Always go through native, even when the device is already connected: native connect is the
+      // only place that adopts a peripheral the OS holds connected (installing its delegate on iOS)
+      // and registers onDisconnect.
       this.Instance.connect(
         deviceId,
         (success: boolean, connectedDeviceId: string, error?: BLENativeError) => {
@@ -383,7 +384,8 @@ export class BleNitroManager {
    */
   public findAndConnect(deviceId: string, options?: { scanTimeout?: number, autoConnectAndroid?: boolean, onDisconnect?: DisconnectEventCallback, onFound?: (device: BLEDevice) => void }): Promise<string> {
     if (this.isConnected(deviceId)) {
-      return Promise.resolve(deviceId);
+      // A peripheral the OS holds connected may not advertise, so connect without scanning.
+      return this.connect(deviceId, options?.onDisconnect, options?.autoConnectAndroid);
     }
     if (this._isScanning) {
       this.stopScan();
