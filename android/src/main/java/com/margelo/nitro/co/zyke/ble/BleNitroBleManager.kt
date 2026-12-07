@@ -113,14 +113,12 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
 
     // GATT operation queue for sequential descriptor writes (Android BLE requirement)
     private val gattOperationQueue = java.util.concurrent.LinkedBlockingQueue<GattOperation>()
-    private var isGattOperationInProgress = false
     private val gattOperationLock = Any()
-    // The descriptor write in flight (guarded by gattOperationLock). Only a completion from its exact
-    // GATT client may finish it; retiring that client fails and releases it.
+    // The descriptor write in flight; the queue is busy exactly while it is set (guarded by
+    // gattOperationLock). Whoever clears it under the lock owns that write's outcome: its completion
+    // from the exact GATT client, a failed start, or retirement of that client. Only that owner
+    // invokes the operation's callback, outside the lock.
     private var activeDescriptorWrite: GattOperation.WriteDescriptor? = null
-
-    // Descriptor write callback storage (key: deviceId:descriptorUuid)
-    private val descriptorWriteCallbacks = ConcurrentHashMap<String, (Boolean, BLENativeError?) -> Unit>()
 
     // Android permits only one outstanding ATT operation per GATT connection.
     // Defer service discovery while an MTU request is in flight so the two
@@ -470,27 +468,15 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             }
             
             override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                // Handle descriptor write (for enabling/disabling notifications)
-                val deviceId = gatt.device.address
-                val descriptorUuid = descriptor.uuid.toString()
-                val callbackKey = "$deviceId:$descriptorUuid"
-
-                // Only the completion of the write in flight, from its exact GATT client, may finish
-                // it (and so release the shared queue). A write of a retired client was already
-                // failed and released by releaseGattOperations().
-                val completion = synchronized(gattOperationLock) {
-                    val active = activeDescriptorWrite
-                    if (active != null && active.gatt === gatt && "${active.deviceId}:${active.descriptor.uuid}" == callbackKey) {
-                        descriptorWriteCallbacks.remove(callbackKey)
-                    } else {
-                        null
-                    }
-                }
-                completion?.let { callback ->
+                // Handle descriptor write (for enabling/disabling notifications). Only the completion
+                // of the write in flight, from its exact GATT client, may finish it. If retirement
+                // (or a failed start) claimed it first, this completion is ignored.
+                val completed = claimActiveDescriptorWrite { it.gatt === gatt && it.descriptor.uuid == descriptor.uuid }
+                if (completed != null) {
                     if (status == BluetoothGatt.GATT_SUCCESS) {
-                        callback(true, null)
+                        completed.callback(true, null)
                     } else {
-                        callback(false, gattOperationError(status, "Descriptor write failed with status: $status"))
+                        completed.callback(false, gattOperationError(status, "Descriptor write failed with status: $status"))
                     }
                 }
 
@@ -613,24 +599,38 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
      * still queued. Then lets the queue continue. Call without holding connectionLock.
      */
     private fun releaseGattOperations(gatt: BluetoothGatt) {
-        val failed = mutableListOf<(Boolean, BLENativeError?) -> Unit>()
+        val failed = mutableListOf<GattOperation.WriteDescriptor>()
         synchronized(gattOperationLock) {
             val active = activeDescriptorWrite
             if (active != null && active.gatt === gatt) {
-                descriptorWriteCallbacks.remove("${active.deviceId}:${active.descriptor.uuid}")
+                // Claimed here, so a completion that races this retirement is ignored.
                 activeDescriptorWrite = null
-                isGattOperationInProgress = false
-                failed.add(active.callback)
+                failed.add(active)
             }
-            val queued = gattOperationQueue.filter { it is GattOperation.WriteDescriptor && it.gatt === gatt }
-            queued.forEach { op ->
-                if (gattOperationQueue.remove(op) && op is GattOperation.WriteDescriptor) failed.add(op.callback)
+            gattOperationQueue.filter { it is GattOperation.WriteDescriptor && it.gatt === gatt }.forEach { op ->
+                if (gattOperationQueue.remove(op) && op is GattOperation.WriteDescriptor) failed.add(op)
             }
         }
         val error = libraryError(BleNitroLibraryErrorCode.DISCONNECTED_DURING_OPERATION, "Disconnected before the descriptor write completed")
-        failed.forEach { it(false, error) }
+        failed.forEach { it.callback(false, error) }
         processNextGattOperation()
     }
+
+    /**
+     * Clears the write in flight if it matches; the caller then owns its outcome and invokes its
+     * callback outside the lock. Returns null when another path (completion, failed start,
+     * retirement) already claimed it.
+     */
+    private inline fun claimActiveDescriptorWrite(matches: (GattOperation.WriteDescriptor) -> Boolean): GattOperation.WriteDescriptor? =
+        synchronized(gattOperationLock) {
+            val active = activeDescriptorWrite
+            if (active != null && matches(active)) {
+                activeDescriptorWrite = null
+                active
+            } else {
+                null
+            }
+        }
 
     private fun clearMtuGateState(deviceId: String) {
         synchronized(mtuGateLock) {
@@ -661,40 +661,31 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
      * Process the next GATT operation in the queue if none is currently running.
      */
     private fun processNextGattOperation() {
-        synchronized(gattOperationLock) {
-            if (isGattOperationInProgress) {
-                return
-            }
-
-            val operation = gattOperationQueue.poll() ?: return
-            isGattOperationInProgress = true
-
-            when (operation) {
-                is GattOperation.WriteDescriptor -> {
-                    activeDescriptorWrite = operation
-                    val callbackKey = "${operation.deviceId}:${operation.descriptor.uuid}"
-                    descriptorWriteCallbacks[callbackKey] = { success, error ->
-                        synchronized(gattOperationLock) {
-                            isGattOperationInProgress = false
-                            if (activeDescriptorWrite === operation) activeDescriptorWrite = null
-                        }
-                        operation.callback(success, error)
-                    }
-
-                    operation.descriptor.value = operation.value
-                    val success = operation.gatt.writeDescriptor(operation.descriptor)
-                    if (!success) {
-                        descriptorWriteCallbacks.remove(callbackKey)
-                        synchronized(gattOperationLock) {
-                            isGattOperationInProgress = false
-                            if (activeDescriptorWrite === operation) activeDescriptorWrite = null
-                        }
-                        operation.callback(false, libraryError(BleNitroLibraryErrorCode.OPERATION_INITIATION_FAILED, "Failed to initiate descriptor write"))
-                        // Try next operation
-                        processNextGattOperation()
-                    }
+        while (true) {
+            // Install the next write as the one in flight, unless one already is.
+            val operation: GattOperation.WriteDescriptor = synchronized(gattOperationLock) {
+                if (activeDescriptorWrite != null) return
+                when (val next = gattOperationQueue.poll() ?: return) {
+                    is GattOperation.WriteDescriptor -> next.also { activeDescriptorWrite = it }
                 }
             }
+
+            // Submit outside the lock. A refused or throwing start (e.g. BLUETOOTH_CONNECT revoked)
+            // never escapes to the caller: it fails this exact operation, if no other path claimed
+            // it meanwhile, and moves on to the next one.
+            val startError: BLENativeError? = try {
+                operation.descriptor.value = operation.value
+                if (operation.gatt.writeDescriptor(operation.descriptor)) {
+                    null
+                } else {
+                    libraryError(BleNitroLibraryErrorCode.OPERATION_INITIATION_FAILED, "Failed to initiate descriptor write")
+                }
+            } catch (e: Exception) {
+                libraryError(BleNitroLibraryErrorCode.NATIVE_EXCEPTION, "Descriptor write error: ${e.message}")
+            }
+            // Started: its completion or the retirement of its client continues the queue.
+            if (startError == null) return
+            claimActiveDescriptorWrite { it === operation }?.let { it.callback(false, startError) }
         }
     }
 
