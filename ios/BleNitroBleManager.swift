@@ -270,8 +270,29 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     }
     
     // MARK: - Connection Management
+    // CoreBluetooth delivers connection events on the main queue (setupCentralManager), while Nitro
+    // calls connect() / disconnect() on the JS thread. Run their work on the main queue too, so it
+    // never interleaves with didConnect / didFailToConnect / didDisconnectPeripheral: a check-then-act
+    // such as deferring a connect behind a teardown, or cancelling a pending connect, cannot be split
+    // by a delegate callback. Both settle through callbacks, so running later changes nothing for the
+    // caller, and calls from one thread keep their order.
+    private func onCentralQueue(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
     public func connect(deviceId: String, callback: @escaping (Bool, String, BLENativeError?) -> Void, disconnectCallback: ((String, Bool, BLENativeError?) -> Void)?, autoConnectAndroid: Bool?) throws {
         ensureCentralManager()
+        onCentralQueue {
+            self.startConnect(deviceId: deviceId, callback: callback, disconnectCallback: disconnectCallback)
+        }
+    }
+
+    // Runs on the main queue (onCentralQueue).
+    private func startConnect(deviceId: String, callback: @escaping (Bool, String, BLENativeError?) -> Void, disconnectCallback: ((String, Bool, BLENativeError?) -> Void)?) {
         // Find peripheral by identifier
         guard let peripheral = findPeripheral(by: deviceId) else {
             callback(false, "", libraryError(BleNitroLibraryErrorCode.deviceNotFound, "Peripheral not found"))
@@ -323,6 +344,13 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     
     public func disconnect(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) throws {
         ensureCentralManager()
+        onCentralQueue {
+            self.startDisconnect(deviceId: deviceId, callback: callback)
+        }
+    }
+
+    // Runs on the main queue (onCentralQueue).
+    private func startDisconnect(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) {
         guard let peripheral = connectedPeripherals[deviceId] ?? findPeripheral(by: deviceId) else {
             // An unknown peripheral cannot be connected; same code as Android.
             callback(false, libraryError(BleNitroLibraryErrorCode.deviceNotConnected, "Device not connected"))
@@ -854,11 +882,7 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         // The teardown is settled: run the connect() calls that waited for it, on a fresh delegate.
         if let deferred = deferredConnects.removeValue(forKey: deviceId) {
             for pending in deferred {
-                do {
-                    try connect(deviceId: deviceId, callback: pending.callback, disconnectCallback: pending.disconnectCallback, autoConnectAndroid: nil)
-                } catch {
-                    pending.callback(false, "", libraryError(BleNitroLibraryErrorCode.nativeException, "Connection error: \(error.localizedDescription)"))
-                }
+                startConnect(deviceId: deviceId, callback: pending.callback, disconnectCallback: pending.disconnectCallback)
             }
         }
     }
