@@ -39,6 +39,13 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     // state restoration). connectedPeripherals also holds peripherals that getConnectedDevices()
     // retrieved from the system; those must still be connected locally before use.
     private var locallyConnectedPeripherals: Set<String> = []
+    // connect() calls that arrived while disconnect() was tearing down an established link of this
+    // central. They run once didDisconnectPeripheral has settled that teardown.
+    private struct DeferredConnect {
+        let callback: (Bool, String, BLENativeError?) -> Void
+        let disconnectCallback: ((String, Bool, BLENativeError?) -> Void)?
+    }
+    private var deferredConnects: [String: [DeferredConnect]] = [:]
     private var scanCallback: ((BLEDevice) -> Void)?
     private var stateChangeCallback: ((BLEState) -> Void)?
     private var isCurrentlyScanning = false
@@ -263,14 +270,43 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     }
     
     // MARK: - Connection Management
+    // CoreBluetooth delivers connection events on the main queue (setupCentralManager), while Nitro
+    // calls connect() / disconnect() on the JS thread. Run their work on the main queue too, so it
+    // never interleaves with didConnect / didFailToConnect / didDisconnectPeripheral: a check-then-act
+    // such as deferring a connect behind a teardown, or cancelling a pending connect, cannot be split
+    // by a delegate callback. Both settle through callbacks, so running later changes nothing for the
+    // caller, and calls from one thread keep their order.
+    private func onCentralQueue(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
     public func connect(deviceId: String, callback: @escaping (Bool, String, BLENativeError?) -> Void, disconnectCallback: ((String, Bool, BLENativeError?) -> Void)?, autoConnectAndroid: Bool?) throws {
         ensureCentralManager()
+        onCentralQueue {
+            self.startConnect(deviceId: deviceId, callback: callback, disconnectCallback: disconnectCallback)
+        }
+    }
+
+    // Runs on the main queue (onCentralQueue).
+    private func startConnect(deviceId: String, callback: @escaping (Bool, String, BLENativeError?) -> Void, disconnectCallback: ((String, Bool, BLENativeError?) -> Void)?) {
         // Find peripheral by identifier
         guard let peripheral = findPeripheral(by: deviceId) else {
             callback(false, "", libraryError(BleNitroLibraryErrorCode.deviceNotFound, "Peripheral not found"))
             return
         }
         
+        // disconnect() is tearing down an established link of this central: connect again once
+        // didDisconnectPeripheral has settled that teardown, like Android defers a connect behind a
+        // DISCONNECTING client. Joining the old delegate now would let the teardown take this connect.
+        if locallyConnectedPeripherals.contains(deviceId) && intentionalDisconnections.contains(deviceId) {
+            deferredConnects[deviceId, default: []].append(DeferredConnect(callback: callback, disconnectCallback: disconnectCallback))
+            return
+        }
+
         // Already connected by this central (a live session, or restored by state restoration): keep
         // the existing delegate so running subscriptions keep their callbacks, register onDisconnect
         // (keeping the current one when none is passed) and resolve.
@@ -308,10 +344,23 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     
     public func disconnect(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) throws {
         ensureCentralManager()
+        onCentralQueue {
+            self.startDisconnect(deviceId: deviceId, callback: callback)
+        }
+    }
+
+    // Runs on the main queue (onCentralQueue).
+    private func startDisconnect(deviceId: String, callback: @escaping (Bool, BLENativeError?) -> Void) {
         guard let peripheral = connectedPeripherals[deviceId] ?? findPeripheral(by: deviceId) else {
             // An unknown peripheral cannot be connected; same code as Android.
             callback(false, libraryError(BleNitroLibraryErrorCode.deviceNotConnected, "Device not connected"))
             return
+        }
+
+        // connect() calls waiting for a teardown are cancelled by this disconnect().
+        if let deferred = deferredConnects.removeValue(forKey: deviceId) {
+            let cancelled = libraryError(BleNitroLibraryErrorCode.connectionCancelled, "Connection cancelled")
+            deferred.forEach { $0.callback(false, "", cancelled) }
         }
 
         // Cancel a pending connect. Check the pending callback, not peripheral.state: a peripheral the
@@ -332,8 +381,27 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             return
         }
 
-        // Store disconnect callback in delegate
-        peripheralDelegates[deviceId]?.disconnectionCallback = callback
+        // Only a link this central made (didConnect or state restoration) produces the
+        // didDisconnectPeripheral that settles this call. A peripheral only the system holds connected
+        // (a getConnectedDevices() result), or an idle one seen earlier, would leave the callback
+        // waiting forever, so report it as not connected, like Android does without a client.
+        guard locallyConnectedPeripherals.contains(deviceId) else {
+            callback(false, libraryError(BleNitroLibraryErrorCode.deviceNotConnected, "Device not connected"))
+            return
+        }
+
+        // Keep the delegate that didDisconnectPeripheral settles through. A second disconnect() while
+        // the first is still in flight settles together with it instead of replacing it.
+        let delegate = peripheralDelegates[deviceId] ?? BlePeripheralDelegate(deviceId: deviceId, manager: self)
+        peripheralDelegates[deviceId] = delegate
+        if let previous = delegate.disconnectionCallback {
+            delegate.disconnectionCallback = { success, error in
+                previous(success, error)
+                callback(success, error)
+            }
+        } else {
+            delegate.disconnectionCallback = callback
+        }
 
         // Mark this as an intentional disconnection
         intentionalDisconnections.insert(deviceId)
@@ -778,10 +846,12 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     
     internal func handleDeviceDisconnected(_ peripheral: CBPeripheral, error: Error?) {
         let deviceId = peripheral.identifier.uuidString
-        // A connect is pending, so this app holds no link to lose: the event is a late echo of a
-        // pending connect that disconnect() cancelled, and a retry connect() is already waiting.
-        // Leave its delegate alone so the retry still settles through didConnect / didFailToConnect.
-        if peripheralDelegates[deviceId]?.connectionCallback != nil {
+        // A connect is pending and this central holds no established link to lose: the event is a
+        // late echo of a pending connect that disconnect() cancelled, and a retry connect() is already
+        // waiting. Leave its delegate alone so the retry still settles through didConnect /
+        // didFailToConnect. (A connect() during the teardown of an established link is deferred
+        // instead, so it never sits on this delegate.)
+        if peripheralDelegates[deviceId]?.connectionCallback != nil && !locallyConnectedPeripherals.contains(deviceId) {
             return
         }
         connectedPeripherals.removeValue(forKey: deviceId)
@@ -808,6 +878,13 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         }
         
         peripheralDelegates.removeValue(forKey: deviceId)
+
+        // The teardown is settled: run the connect() calls that waited for it, on a fresh delegate.
+        if let deferred = deferredConnects.removeValue(forKey: deviceId) {
+            for pending in deferred {
+                startConnect(deviceId: deviceId, callback: pending.callback, disconnectCallback: pending.disconnectCallback)
+            }
+        }
     }
     
     private func createBLEDevice(

@@ -292,14 +292,14 @@ describe('BleNitro', () => {
   test('disconnect rejects with BleNitroError carrying library code', async () => {
     mockNative.isConnected.mockReturnValue(true);
     mockNative.disconnect.mockImplementation((_id: string, callback: (success: boolean, error?: BLENativeError) => void) => {
-      callback(false, libraryError(BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED, 'Device not connected'));
+      callback(false, libraryError(BleNitroLibraryErrorCode.NATIVE_EXCEPTION, 'Disconnect error: boom'));
     });
 
     const rejection = await BleManager.disconnect('device-lib-fail').catch(e => e);
     expect(rejection).toBeInstanceOf(BleNitroError);
     expect(rejection).not.toBeInstanceOf(BlePlatformError); // libraryCode routes it away from the platform class
     // BleNitroError exposes the library code as its own `code`, not as libraryCode
-    expect(rejection).toMatchObject({ domain: BLE_NITRO_LIBRARY_DOMAIN, code: BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED, message: 'Device not connected' });
+    expect(rejection).toMatchObject({ domain: BLE_NITRO_LIBRARY_DOMAIN, code: BleNitroLibraryErrorCode.NATIVE_EXCEPTION, message: 'Disconnect error: boom' });
     mockNative.isConnected.mockReset();
   });
 
@@ -537,6 +537,135 @@ describe('BleNitro', () => {
 
     expect(mockNative.disconnect).toHaveBeenCalledWith('device', expect.any(Function));
     expect(result).toBe('device');
+  });
+
+  describe('disconnect on a device that is not connected', () => {
+    type ConnectCallback = (success: boolean, deviceId: string, error?: BLENativeError) => void;
+    type DisconnectCallback = (success: boolean, error?: BLENativeError) => void;
+
+    // Native connect that stays pending until the test settles it.
+    let pendingConnect: ConnectCallback | undefined;
+    // Later tests in this file rely on mock implementations set by earlier ones; put them back.
+    let saved: { isConnected?: (...args: never[]) => unknown, connect?: (...args: never[]) => unknown, disconnect?: (...args: never[]) => unknown } = {};
+
+    beforeEach(() => {
+      saved = {
+        isConnected: mockNative.isConnected.getMockImplementation(),
+        connect: mockNative.connect.getMockImplementation(),
+        disconnect: mockNative.disconnect.getMockImplementation(),
+      };
+      pendingConnect = undefined;
+      mockNative.isConnected.mockImplementation(() => false);
+      mockNative.connect.mockImplementation((_id: string, callback: ConnectCallback) => {
+        pendingConnect = callback;
+      });
+    });
+
+    afterEach(() => {
+      mockNative.isConnected.mockReset().mockImplementation(saved.isConnected);
+      mockNative.connect.mockReset().mockImplementation(saved.connect);
+      mockNative.disconnect.mockReset().mockImplementation(saved.disconnect);
+    });
+
+    test('resolves without calling native when no connect is pending', async () => {
+      const result = await BleManager.disconnect('device-idle');
+
+      expect(result).toBe('device-idle');
+      expect(mockNative.disconnect).not.toHaveBeenCalled();
+    });
+
+    test('calls native to cancel a pending connect', async () => {
+      mockNative.disconnect.mockImplementation((id: string, callback: DisconnectCallback) => {
+        // Native rejects the pending connect, then settles disconnect.
+        pendingConnect?.(false, '', libraryError(BleNitroLibraryErrorCode.CONNECTION_CANCELLED, 'Connection cancelled'));
+        callback(true, undefined);
+      });
+
+      const connecting = BleManager.connect('device-connecting').catch(e => e);
+      const result = await BleManager.disconnect('device-connecting');
+
+      expect(mockNative.disconnect).toHaveBeenCalledWith('device-connecting', expect.any(Function));
+      expect(result).toBe('device-connecting');
+      const rejection = await connecting;
+      expect(rejection).toBeInstanceOf(BleNitroError);
+      expect(rejection).toMatchObject({ code: BleNitroLibraryErrorCode.CONNECTION_CANCELLED });
+    });
+
+    test('resolves when native reports deviceNotConnected', async () => {
+      mockNative.disconnect.mockImplementation((_id: string, callback: DisconnectCallback) => {
+        callback(false, libraryError(BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED, 'Device not connected'));
+      });
+
+      BleManager.connect('device-raced').catch(() => {});
+      const result = await BleManager.disconnect('device-raced');
+
+      expect(mockNative.disconnect).toHaveBeenCalledTimes(1);
+      expect(result).toBe('device-raced');
+      pendingConnect?.(false, '', libraryError(BleNitroLibraryErrorCode.UNKNOWN, 'Connection failed'));
+    });
+
+    test('rejects on other native errors', async () => {
+      mockNative.disconnect.mockImplementation((_id: string, callback: DisconnectCallback) => {
+        callback(false, libraryError(BleNitroLibraryErrorCode.NATIVE_EXCEPTION, 'Disconnect error: boom'));
+      });
+
+      BleManager.connect('device-disconnect-fails').catch(() => {});
+      const rejection = await BleManager.disconnect('device-disconnect-fails').catch(e => e);
+
+      expect(rejection).toBeInstanceOf(BleNitroError);
+      expect(rejection).toMatchObject({ code: BleNitroLibraryErrorCode.NATIVE_EXCEPTION, message: 'Disconnect error: boom' });
+      pendingConnect?.(false, '', libraryError(BleNitroLibraryErrorCode.UNKNOWN, 'Connection failed'));
+    });
+
+    test.each([
+      ['resolves', true],
+      ['rejects', false],
+    ])('a connect that %s is no longer pending', async (_label, success) => {
+      const connecting = BleManager.connect('device-settled').catch(() => undefined);
+      pendingConnect?.(success, success ? 'device-settled' : '', success ? undefined : libraryError(BleNitroLibraryErrorCode.UNKNOWN, 'Connection failed'));
+      await connecting;
+
+      const result = await BleManager.disconnect('device-settled');
+
+      expect(result).toBe('device-settled');
+      expect(mockNative.disconnect).not.toHaveBeenCalled();
+    });
+
+    test('a device stays pending until every joined connect settles', async () => {
+      const callbacks: ConnectCallback[] = [];
+      mockNative.connect.mockImplementation((_id: string, callback: ConnectCallback) => {
+        callbacks.push(callback);
+      });
+      mockNative.disconnect.mockImplementation((_id: string, callback: DisconnectCallback) => {
+        callback(true, undefined);
+      });
+
+      const first = BleManager.connect('device-joined');
+      const second = BleManager.connect('device-joined');
+      callbacks[0]?.(true, 'device-joined');
+      await first;
+
+      await BleManager.disconnect('device-joined');
+      expect(mockNative.disconnect).toHaveBeenCalledTimes(1);
+
+      callbacks[1]?.(true, 'device-joined');
+      await second;
+      mockNative.disconnect.mockClear();
+
+      await BleManager.disconnect('device-joined');
+      expect(mockNative.disconnect).not.toHaveBeenCalled();
+    });
+
+    test('a connect that throws synchronously is no longer pending', async () => {
+      mockNative.connect.mockImplementation(() => {
+        throw new Error('native threw');
+      });
+
+      await expect(BleManager.connect('device-throws')).rejects.toThrow('native threw');
+      await BleManager.disconnect('device-throws');
+
+      expect(mockNative.disconnect).not.toHaveBeenCalled();
+    });
   });
 
   test('subscribeToCharacteristic calls callback', async () => {
