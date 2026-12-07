@@ -314,9 +314,12 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             return
         }
 
-        if peripheral.state == .connecting, let delegate = peripheralDelegates[deviceId] {
-            delegate.connectionCallback?(false, "", libraryError(BleNitroLibraryErrorCode.connectionCancelled, "Connection cancelled"))
+        // Cancel a pending connect. Check the pending callback, not peripheral.state: a peripheral the
+        // system holds connected reads .connected while this app's local connect is still pending.
+        // didConnect / didFailToConnect clear connectionCallback, so non-nil means pending.
+        if let delegate = peripheralDelegates[deviceId], let pendingConnect = delegate.connectionCallback {
             delegate.connectionCallback = nil
+            pendingConnect(false, "", libraryError(BleNitroLibraryErrorCode.connectionCancelled, "Connection cancelled"))
         }
 
         // Store disconnect callback in delegate

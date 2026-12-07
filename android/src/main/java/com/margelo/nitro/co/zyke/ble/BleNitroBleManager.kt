@@ -80,10 +80,27 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
     // Device connections
     private val connectedDevices = ConcurrentHashMap<String, BluetoothGatt>()
     private val deviceCallbacks = ConcurrentHashMap<String, DeviceCallbacks>()
-    // The GATT client of this app that reported STATE_CONNECTED, per device. isConnected() reads the
-    // adapter-wide link state, which is already "connected" while our own client is still connecting
-    // if the system or another app holds the link; connect() needs to know about our client.
-    private val readyGatts = ConcurrentHashMap<String, BluetoothGatt>()
+
+    // Lifecycle of this app's GATT client per device. connect(), disconnect() and the connection-state
+    // callback read and change it only under connectionLock, so a connect() can never miss a
+    // transition and open a second client. isConnected() reads the adapter-wide link state instead,
+    // which is "connected" while our own client is still connecting if the system or another app
+    // holds the link. Never invoke a user callback while holding connectionLock.
+    private enum class GattPhase { CONNECTING, READY, DISCONNECTING }
+    private class GattClient(val gatt: BluetoothGatt, var phase: GattPhase)
+    private class DeferredConnect(
+        val callback: (success: Boolean, deviceId: String, error: BLENativeError?) -> Unit,
+        val disconnectCallback: ((deviceId: String, interrupted: Boolean, error: BLENativeError?) -> Unit)?,
+        val autoConnectAndroid: Boolean?
+    )
+    private val connectionLock = Any()
+    private val gattClients = HashMap<String, GattClient>()
+    // connect() calls that arrived while the client was disconnecting; they run after teardown.
+    private val deferredConnects = HashMap<String, MutableList<DeferredConnect>>()
+    // If STATE_DISCONNECTED never arrives after disconnect(), tear down anyway after this long, so a
+    // deferred reconnect cannot wait forever.
+    private val teardownTimeoutMs = 3000L
+    private val teardownHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     // Read callback storage for proper response handling (key: deviceId:characteristicId)
     private val readCallbacks = ConcurrentHashMap<String, (Boolean, ArrayBuffer, BLENativeError?) -> Unit>()
@@ -329,39 +346,28 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 when (newState) {
                     BluetoothProfile.STATE_CONNECTED -> {
-                        clearMtuGateState(deviceId)
-                        readyGatts[deviceId] = gatt
                         var connectCb: ((Boolean, String, BLENativeError?) -> Unit)? = null
-                        // Mutate the record in place: deferred work (discoverServices behind the MTU
-                        // gate) holds a reference to it, so replacing it would orphan that state.
-                        deviceCallbacks.compute(deviceId) { _, callbacks ->
-                            connectCb = callbacks?.connectCallback
-                            callbacks?.apply { connectCallback = null }
+                        synchronized(connectionLock) {
+                            val client = gattClients[deviceId]
+                            // Only the current client, and only while it is connecting (a client being
+                            // torn down stays torn down).
+                            if (client == null || client.gatt !== gatt || client.phase != GattPhase.CONNECTING) {
+                                return
+                            }
+                            // Reset before READY is visible, so an MTU request made right after a
+                            // repeated connect() resolves is not wiped.
+                            clearMtuGateState(deviceId)
+                            client.phase = GattPhase.READY
+                            // Mutate the record in place: deferred work (discoverServices behind the
+                            // MTU gate) holds a reference to it, so replacing it would orphan that state.
+                            deviceCallbacks.compute(deviceId) { _, callbacks ->
+                                connectCb = callbacks?.connectCallback
+                                callbacks?.apply { connectCallback = null }
+                            }
                         }
                         connectCb?.invoke(true, deviceId, null)
                     }
-                    BluetoothProfile.STATE_DISCONNECTED -> {
-                        // Clean up
-                        clearMtuGateState(deviceId)
-                        connectedDevices.remove(deviceId)
-                        readyGatts.remove(deviceId)
-                        val interrupted = status != BluetoothGatt.GATT_SUCCESS
-                        val cb = deviceCallbacks.remove(deviceId)
-                        // If a discoverServices() call was still in flight (or deferred
-                        // behind an MTU request), it will never receive onServicesDiscovered
-                        // now. Fail it explicitly so the JS promise does not hang forever.
-                        cb?.serviceDiscoveryCallback?.invoke(false, libraryError(BleNitroLibraryErrorCode.DISCONNECTED_DURING_OPERATION, "Disconnected before service discovery completed"))
-                        val pendingConnect = cb?.connectCallback
-                        if (pendingConnect != null) {
-                            // STATE_CONNECTED never arrived (it clears connectCallback), so this
-                            // is a failed connect. Settle the connect() promise and, like iOS
-                            // didFailToConnect, emit no disconnect event for a link that never existed.
-                            pendingConnect(false, deviceId, if (interrupted) gattConnectionError(status, "Connection failed with status: $status") else libraryError(BleNitroLibraryErrorCode.UNKNOWN, "Connection failed"))
-                        } else {
-                            cb?.disconnectCallback?.invoke(deviceId, interrupted, if (interrupted) gattConnectionError(status, "Connection lost") else null)
-                        }
-                        gatt.close()
-                    }
+                    BluetoothProfile.STATE_DISCONNECTED -> finishTeardown(deviceId, gatt, status)
                 }
             }
 
@@ -517,6 +523,49 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
         // thread (fallback). Start the deferred discovery on the main looper so GATT
         // operations are always issued from a single, consistent thread.
         discoveryToStart?.let { mtuHandler.post(it) }
+    }
+
+    /**
+     * Releases a GATT client after STATE_DISCONNECTED (or the teardown timeout) and settles its
+     * callbacks. Only the client that is current for the device is closed and clears the device's
+     * state; a callback for any other client is ignored. Then runs connect() calls deferred during
+     * teardown.
+     */
+    private fun finishTeardown(deviceId: String, gatt: BluetoothGatt, status: Int) {
+        var cb: DeviceCallbacks? = null
+        var deferred: List<DeferredConnect> = emptyList()
+        var isCurrent = false
+        synchronized(connectionLock) {
+            val client = gattClients[deviceId]
+            if (client != null && client.gatt === gatt) {
+                isCurrent = true
+                gattClients.remove(deviceId)
+                connectedDevices.remove(deviceId)
+                cb = deviceCallbacks.remove(deviceId)
+                deferred = deferredConnects.remove(deviceId) ?: emptyList()
+            }
+        }
+        // A client that is no longer current was already closed when it stopped being current (a late
+        // callback, or the teardown timeout after STATE_DISCONNECTED arrived): nothing to do.
+        if (!isCurrent) return
+        gatt.close()
+
+        clearMtuGateState(deviceId)
+        val interrupted = status != BluetoothGatt.GATT_SUCCESS
+        // If a discoverServices() call was still in flight (or deferred behind an MTU request), it
+        // will never receive onServicesDiscovered now. Fail it so the JS promise does not hang.
+        cb?.serviceDiscoveryCallback?.invoke(false, libraryError(BleNitroLibraryErrorCode.DISCONNECTED_DURING_OPERATION, "Disconnected before service discovery completed"))
+        val pendingConnect = cb?.connectCallback
+        if (pendingConnect != null) {
+            // STATE_CONNECTED never arrived (it clears connectCallback), so this is a failed
+            // connect. Settle the connect() promise and, like iOS didFailToConnect, emit no
+            // disconnect event for a link that never existed.
+            pendingConnect(false, deviceId, if (interrupted) gattConnectionError(status, "Connection failed with status: $status") else libraryError(BleNitroLibraryErrorCode.UNKNOWN, "Connection failed"))
+        } else {
+            cb?.disconnectCallback?.invoke(deviceId, interrupted, if (interrupted) gattConnectionError(status, "Connection lost") else null)
+        }
+
+        deferred.forEach { connect(deviceId, it.callback, it.disconnectCallback, it.autoConnectAndroid) }
     }
 
     private fun clearMtuGateState(deviceId: String) {
@@ -777,60 +826,69 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
                 return
             }
             
-            // This app already has a GATT client for the device: reuse it instead of opening a second
-            // one (the old BluetoothGatt would leak and count against the GATT client limit). The
-            // callback record is updated in place, never replaced, so subscriptions and deferred
-            // discovery keep working; onDisconnect is replaced only when one is passed.
-            // A device connected only at the system level has no GATT of ours and connects below.
-            val existingGatt = connectedDevices[deviceId]
-            if (existingGatt != null) {
-                if (readyGatts[deviceId] === existingGatt) {
-                    // Our client reported STATE_CONNECTED: resolve now.
-                    deviceCallbacks.compute(deviceId) { _, existing ->
-                        (existing ?: DeviceCallbacks()).apply {
-                            if (disconnectCallback != null) this.disconnectCallback = disconnectCallback
-                        }
-                    }
-                    callback(true, deviceId, null)
-                    return
-                }
-                // Our client is still connecting: join the pending connect so both callers settle
-                // together (on success, failure or cancellation).
-                var joined = false
-                deviceCallbacks.compute(deviceId) { _, existing ->
-                    val pending = existing?.connectCallback
-                    if (existing != null && pending != null) {
-                        existing.connectCallback = { success, id, error ->
-                            pending(success, id, error)
-                            callback(success, id, error)
-                        }
-                        if (disconnectCallback != null) existing.disconnectCallback = disconnectCallback
-                        joined = true
-                    }
-                    existing
-                }
-                if (joined) return
+            val context = appContext
+            if (context == null) {
+                callback(false, deviceId, libraryError(BleNitroLibraryErrorCode.CONTEXT_UNAVAILABLE, "Context not available"))
+                return
             }
 
-            // Store callbacks for this device
-            deviceCallbacks[deviceId] = DeviceCallbacks(
-                connectCallback = callback,
-                disconnectCallback = disconnectCallback
-            )
-            
-            // Create GATT callback
-            val gattCallback = createGattCallback(deviceId)
-            
-            // Connect to device
-            val context = appContext
-            if (context != null) {
-                val autoConnect = autoConnectAndroid ?: false
-                val gatt = device.connectGatt(context, autoConnect, gattCallback)
-                connectedDevices[deviceId] = gatt
-            } else {
-                callback(false, deviceId, libraryError(BleNitroLibraryErrorCode.CONTEXT_UNAVAILABLE, "Context not available"))
+            // At most one GATT client of this app per device (a second one would leak and count
+            // against the GATT client limit). The decision is made under connectionLock, the same
+            // lock the connection-state callback transitions under, so it cannot race a transition.
+            // The callback record is updated in place, never replaced, so subscriptions and deferred
+            // discovery keep working; onDisconnect is replaced only when one is passed.
+            var resolveNow = false
+            var openFailed = false
+            synchronized(connectionLock) {
+                val client = gattClients[deviceId]
+                when (client?.phase) {
+                    GattPhase.READY -> {
+                        deviceCallbacks.compute(deviceId) { _, existing ->
+                            (existing ?: DeviceCallbacks()).apply {
+                                if (disconnectCallback != null) this.disconnectCallback = disconnectCallback
+                            }
+                        }
+                        resolveNow = true
+                    }
+                    GattPhase.CONNECTING -> {
+                        // Join the pending connect: both callers settle together (on success,
+                        // failure or cancellation).
+                        deviceCallbacks.compute(deviceId) { _, existing ->
+                            (existing ?: DeviceCallbacks()).apply {
+                                val pending = connectCallback
+                                connectCallback = if (pending == null) callback else { success, id, error ->
+                                    pending(success, id, error)
+                                    callback(success, id, error)
+                                }
+                                if (disconnectCallback != null) this.disconnectCallback = disconnectCallback
+                            }
+                        }
+                    }
+                    GattPhase.DISCONNECTING -> {
+                        // The client is closing: connect again once teardown has finished.
+                        deferredConnects.getOrPut(deviceId) { mutableListOf() }
+                            .add(DeferredConnect(callback, disconnectCallback, autoConnectAndroid))
+                    }
+                    null -> {
+                        // No client of ours (possibly connected at the system level): open one.
+                        // Its state-change callbacks block on connectionLock until it is registered.
+                        val gatt = device.connectGatt(context, autoConnectAndroid ?: false, createGattCallback(deviceId))
+                        if (gatt == null) {
+                            openFailed = true
+                        } else {
+                            deviceCallbacks[deviceId] = DeviceCallbacks(
+                                connectCallback = callback,
+                                disconnectCallback = disconnectCallback
+                            )
+                            gattClients[deviceId] = GattClient(gatt, GattPhase.CONNECTING)
+                            connectedDevices[deviceId] = gatt
+                        }
+                    }
+                }
             }
-            
+            if (resolveNow) callback(true, deviceId, null)
+            if (openFailed) callback(false, deviceId, libraryError(BleNitroLibraryErrorCode.OPERATION_INITIATION_FAILED, "Failed to open GATT client"))
+
         } catch (e: SecurityException) {
             callback(false, deviceId, libraryError(BleNitroLibraryErrorCode.PERMISSION_DENIED, "Permission denied"))
         } catch (e: Exception) {
@@ -840,19 +898,55 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
 
     override fun disconnect(deviceId: String, callback: (success: Boolean, error: BLENativeError?) -> Unit) {
         try {
-            val gatt = connectedDevices[deviceId]
-            if (gatt != null) {
-                var pendingConnect: ((Boolean, String, BLENativeError?) -> Unit)? = null
-                deviceCallbacks.compute(deviceId) { _, callbacks ->
-                    pendingConnect = callbacks?.connectCallback
-                    callbacks?.apply { connectCallback = null }
+            var gatt: BluetoothGatt? = null
+            var phaseBefore: GattPhase? = null
+            var pendingConnect: ((Boolean, String, BLENativeError?) -> Unit)? = null
+            var pendingDiscovery: ((Boolean, BLENativeError?) -> Unit)? = null
+            var deferred: List<DeferredConnect> = emptyList()
+            synchronized(connectionLock) {
+                val client = gattClients[deviceId] ?: return@synchronized
+                gatt = client.gatt
+                phaseBefore = client.phase
+                // connect() calls waiting for this teardown are cancelled by it.
+                deferred = deferredConnects.remove(deviceId) ?: emptyList()
+                when (client.phase) {
+                    GattPhase.CONNECTING -> {
+                        // Never connected: cancel the pending connect and release the client now.
+                        // A closed client gets no more callbacks, so nothing waits on STATE_DISCONNECTED.
+                        gattClients.remove(deviceId)
+                        connectedDevices.remove(deviceId)
+                        val record = deviceCallbacks.remove(deviceId)
+                        pendingConnect = record?.connectCallback
+                        pendingDiscovery = record?.serviceDiscoveryCallback
+                    }
+                    GattPhase.READY -> client.phase = GattPhase.DISCONNECTING
+                    GattPhase.DISCONNECTING -> {}
                 }
-                pendingConnect?.invoke(false, deviceId, libraryError(BleNitroLibraryErrorCode.CONNECTION_CANCELLED, "Connection cancelled"))
-                gatt.disconnect()
-                callback(true, null)
-            } else {
-                callback(false, libraryError(BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED, "Device not connected"))
             }
+            val closingGatt = gatt
+            if (closingGatt == null) {
+                callback(false, libraryError(BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED, "Device not connected"))
+                return
+            }
+
+            val cancelled = libraryError(BleNitroLibraryErrorCode.CONNECTION_CANCELLED, "Connection cancelled")
+            deferred.forEach { it.callback(false, deviceId, cancelled) }
+            pendingConnect?.invoke(false, deviceId, cancelled)
+            pendingDiscovery?.invoke(false, libraryError(BleNitroLibraryErrorCode.DISCONNECTED_DURING_OPERATION, "Disconnected before service discovery completed"))
+
+            closingGatt.disconnect()
+            when (phaseBefore) {
+                GattPhase.CONNECTING -> {
+                    clearMtuGateState(deviceId)
+                    closingGatt.close()
+                }
+                GattPhase.READY -> teardownHandler.postDelayed(
+                    { finishTeardown(deviceId, closingGatt, BluetoothGatt.GATT_SUCCESS) },
+                    teardownTimeoutMs
+                )
+                else -> {}
+            }
+            callback(true, null)
         } catch (e: Exception) {
             callback(false, libraryError(BleNitroLibraryErrorCode.NATIVE_EXCEPTION, "Disconnect error: ${e.message}"))
         }
