@@ -372,12 +372,14 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             }
 
             override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                if (!isCurrentClient(deviceId, gatt)) return  // late callback from a retired client
                 // Use the deviceId captured for this callback so the gate key always
                 // matches the one markMtuInFlight() recorded under.
                 settleMtu(deviceId)
             }
             
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                if (!isCurrentClient(deviceId, gatt)) return  // late callback from a retired client
                 val callbacks = deviceCallbacks[deviceId]
                 val serviceDiscoveryCallback = callbacks?.serviceDiscoveryCallback
                 
@@ -392,6 +394,7 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             }
             
             override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+                if (!isCurrentClient(deviceId, gatt)) return  // late callback from a retired client
                 // Handle characteristic read result
                 val deviceId = gatt.device.address
                 val characteristicId = characteristic.uuid.toString()
@@ -413,6 +416,7 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             }
             
             override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+                if (!isCurrentClient(deviceId, gatt)) return  // late callback from a retired client
                 // Handle characteristic write result
                 val deviceId = gatt.device.address
                 val characteristicId = characteristic.uuid.toString()
@@ -434,6 +438,7 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             }
             
             override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+                if (!isCurrentClient(deviceId, gatt)) return  // late callback from a retired client
                 val deviceId = gatt.device.address
                 
                 rssiCallbacks.remove(deviceId)?.let { callback ->
@@ -446,6 +451,7 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             }
             
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+                if (!isCurrentClient(deviceId, gatt)) return  // late callback from a retired client
                 // Handle characteristic notifications
                 val characteristicId = characteristic.uuid.toString()
                 val serviceId = characteristic.service?.uuid?.toString()
@@ -473,8 +479,9 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
                 val descriptorUuid = descriptor.uuid.toString()
                 val callbackKey = "$deviceId:$descriptorUuid"
 
-                // Get and invoke the stored callback
-                descriptorWriteCallbacks.remove(callbackKey)?.let { callback ->
+                // Get and invoke the stored callback (not for a retired client; the queue below
+                // must still advance either way)
+                if (isCurrentClient(deviceId, gatt)) descriptorWriteCallbacks.remove(callbackKey)?.let { callback ->
                     if (status == BluetoothGatt.GATT_SUCCESS) {
                         callback(true, null)
                     } else {
@@ -534,23 +541,19 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
     private fun finishTeardown(deviceId: String, gatt: BluetoothGatt, status: Int) {
         var cb: DeviceCallbacks? = null
         var deferred: List<DeferredConnect> = emptyList()
-        var isCurrent = false
         synchronized(connectionLock) {
             val client = gattClients[deviceId]
-            if (client != null && client.gatt === gatt) {
-                isCurrent = true
-                gattClients.remove(deviceId)
-                connectedDevices.remove(deviceId)
-                cb = deviceCallbacks.remove(deviceId)
-                deferred = deferredConnects.remove(deviceId) ?: emptyList()
-            }
+            // A client that is no longer current was already retired and closed (a late callback, or
+            // the teardown timeout after STATE_DISCONNECTED arrived): nothing to do.
+            if (client == null || client.gatt !== gatt) return
+            // Retire the client completely before the device can get a new one: close it and clear
+            // its device-keyed state while still holding the lock, so a connect() waiting on the lock
+            // starts from a clean slate and this teardown cannot touch the replacement's state.
+            retireClientLocked(deviceId, gatt)
+            cb = deviceCallbacks.remove(deviceId)
+            deferred = deferredConnects.remove(deviceId) ?: emptyList()
         }
-        // A client that is no longer current was already closed when it stopped being current (a late
-        // callback, or the teardown timeout after STATE_DISCONNECTED arrived): nothing to do.
-        if (!isCurrent) return
-        gatt.close()
 
-        clearMtuGateState(deviceId)
         val interrupted = status != BluetoothGatt.GATT_SUCCESS
         // If a discoverServices() call was still in flight (or deferred behind an MTU request), it
         // will never receive onServicesDiscovered now. Fail it so the JS promise does not hang.
@@ -567,6 +570,29 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
 
         deferred.forEach { connect(deviceId, it.callback, it.disconnectCallback, it.autoConnectAndroid) }
     }
+
+    /**
+     * Removes the device's current client and releases it: clears the MTU/discovery gate state,
+     * disconnects if asked, and closes the client. Platform exceptions are swallowed so the client is
+     * always retired. Callers hold connectionLock.
+     */
+    private fun retireClientLocked(deviceId: String, gatt: BluetoothGatt, disconnectFirst: Boolean = false) {
+        gattClients.remove(deviceId)
+        connectedDevices.remove(deviceId)
+        clearMtuGateState(deviceId)
+        if (disconnectFirst) {
+            try { gatt.disconnect() } catch (e: Exception) {
+                android.util.Log.w("BleNitro", "disconnect() failed while retiring GATT client for $deviceId: ${e.message}")
+            }
+        }
+        try { gatt.close() } catch (e: Exception) {
+            android.util.Log.w("BleNitro", "close() failed while retiring GATT client for $deviceId: ${e.message}")
+        }
+    }
+
+    /** True when gatt is the device's current client; callbacks from a retired client are ignored. */
+    private fun isCurrentClient(deviceId: String, gatt: BluetoothGatt): Boolean =
+        synchronized(connectionLock) { gattClients[deviceId]?.gatt === gatt }
 
     private fun clearMtuGateState(deviceId: String) {
         synchronized(mtuGateLock) {
@@ -911,10 +937,10 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
                 deferred = deferredConnects.remove(deviceId) ?: emptyList()
                 when (client.phase) {
                     GattPhase.CONNECTING -> {
-                        // Never connected: cancel the pending connect and release the client now.
-                        // A closed client gets no more callbacks, so nothing waits on STATE_DISCONNECTED.
-                        gattClients.remove(deviceId)
-                        connectedDevices.remove(deviceId)
+                        // Never connected: cancel the pending connect and release the client now,
+                        // under the lock. A closed client gets no more callbacks, so nothing waits on
+                        // STATE_DISCONNECTED.
+                        retireClientLocked(deviceId, client.gatt, disconnectFirst = true)
                         val record = deviceCallbacks.remove(deviceId)
                         pendingConnect = record?.connectCallback
                         pendingDiscovery = record?.serviceDiscoveryCallback
@@ -934,17 +960,25 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             pendingConnect?.invoke(false, deviceId, cancelled)
             pendingDiscovery?.invoke(false, libraryError(BleNitroLibraryErrorCode.DISCONNECTED_DURING_OPERATION, "Disconnected before service discovery completed"))
 
-            closingGatt.disconnect()
-            when (phaseBefore) {
-                GattPhase.CONNECTING -> {
-                    clearMtuGateState(deviceId)
-                    closingGatt.close()
+            if (phaseBefore != GattPhase.CONNECTING) {
+                // Arm the fallback before calling into the platform, so nothing can leave the
+                // client stuck in DISCONNECTING with connect() calls queued behind it.
+                if (phaseBefore == GattPhase.READY) {
+                    teardownHandler.postDelayed(
+                        { finishTeardown(deviceId, closingGatt, BluetoothGatt.GATT_SUCCESS) },
+                        teardownTimeoutMs
+                    )
                 }
-                GattPhase.READY -> teardownHandler.postDelayed(
-                    { finishTeardown(deviceId, closingGatt, BluetoothGatt.GATT_SUCCESS) },
-                    teardownTimeoutMs
-                )
-                else -> {}
+                try {
+                    closingGatt.disconnect()
+                } catch (e: Exception) {
+                    // The platform refused (e.g. BLUETOOTH_CONNECT revoked): retire this exact client
+                    // now and settle its callbacks instead of waiting for a STATE_DISCONNECTED that
+                    // may never come.
+                    finishTeardown(deviceId, closingGatt, BluetoothGatt.GATT_SUCCESS)
+                    callback(false, libraryError(BleNitroLibraryErrorCode.NATIVE_EXCEPTION, "Disconnect error: ${e.message}"))
+                    return
+                }
             }
             callback(true, null)
         } catch (e: Exception) {
