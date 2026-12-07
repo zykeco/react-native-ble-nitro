@@ -26,9 +26,6 @@ func nativeError(from error: Error, message: String? = nil) -> BLENativeError {
  */
 public class BleNitroBleManager: HybridNativeBleNitroSpec {
 
-    // MARK: - Static Properties
-    internal static var globalRestoreStateCallback: (([BLEDevice]) -> Void)?
-    
     // MARK: - Private Properties
     private var centralManager: CBCentralManager!
     private var connectedPeripherals: [String: CBPeripheral] = [:]
@@ -67,14 +64,33 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     private var isCentralManagerInitialized = false
     
     // MARK: - Restore State Properties
+    // Per manager, read and written on bleQueue. Each manager has its own CoreBluetooth restore
+    // identifier, so its restored peripherals go only to its own callback.
     internal var restoreStateCallback: (([BLEDevice]) -> Void)?
+    private var requestedRestoreIdentifier: String?
+    // The identifier the CBCentralManager was created with. Fixed once setup runs; the
+    // willRestoreState guard uses it, so a later write cannot make the two disagree.
+    private var activeRestoreIdentifier: String?
 
     // MARK: - Public Properties (from spec)
-    public var restoreStateIdentifier: String? = nil
+    // Read and written on bleQueue. A write only takes effect before the central manager is set
+    // up (lazy init); CoreBluetooth cannot change the identifier afterwards.
+    public var restoreStateIdentifier: String? {
+        get { return onBleQueueSync { isCentralManagerInitialized ? activeRestoreIdentifier : requestedRestoreIdentifier } }
+        set {
+            onBleQueueSync {
+                if isCentralManagerInitialized {
+                    print("[BleNitro] Warning: restoreStateIdentifier was changed after the central manager was set up. The change is ignored.")
+                    return
+                }
+                requestedRestoreIdentifier = newValue
+            }
+        }
+    }
 
     // MARK: - Initialization
     public init(restoreStateIdentifier: String? = nil, restoreStateCallback: (([BLEDevice]) -> Void)? = nil) {
-        self.restoreStateIdentifier = restoreStateIdentifier
+        self.requestedRestoreIdentifier = restoreStateIdentifier
         self.restoreStateCallback = restoreStateCallback
         self.lazyInitEnabled = Bundle.main.object(forInfoDictionaryKey: "BLENitroLazyInit") as? Bool ?? false
         super.init()
@@ -119,8 +135,9 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         if let showPowerAlert = Bundle.main.object(forInfoDictionaryKey: "BLENitroShowPowerAlert") as? Bool {
             options[CBCentralManagerOptionShowPowerAlertKey] = showPowerAlert
         }
-        print("Restore Identifier: \(String(describing: restoreStateIdentifier))")
-        if let identifier = restoreStateIdentifier {
+        activeRestoreIdentifier = requestedRestoreIdentifier
+        print("Restore Identifier: \(String(describing: activeRestoreIdentifier))")
+        if let identifier = activeRestoreIdentifier {
             options[CBCentralManagerOptionRestoreIdentifierKey] = identifier
         }
 
@@ -170,11 +187,8 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     
     // MARK: - Restore State Management
     public func setRestoreStateCallback(callback: @escaping ([BLEDevice]) -> Void) throws {
-        // Set both static and instance variables. willRestoreState reads them on bleQueue.
-        onBleQueueSync {
-            BleNitroBleManager.globalRestoreStateCallback = callback
-            self.restoreStateCallback = callback
-        }
+        // Per manager: willRestoreState reads it on bleQueue.
+        onBleQueueSync { self.restoreStateCallback = callback }
     }
     
     // MARK: - Scanning Operations
@@ -874,9 +888,7 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
                 peripheral.delegate = delegate
             }
             
-            // Call the restore state callback if set (prioritize static over instance)
-            let callback = BleNitroBleManager.globalRestoreStateCallback ?? restoreStateCallback
-            callback?(restoredDevices)
+            restoreStateCallback?(restoredDevices)
         }
         
         // Restore scanning state if it was active
@@ -896,6 +908,11 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         }
     }
     
+    // Called from willRestoreState, on bleQueue.
+    internal var shouldHandleStateRestoration: Bool {
+        return activeRestoreIdentifier != nil && restoreStateCallback != nil
+    }
+
     internal func handleDeviceDiscovered(
         _ peripheral: CBPeripheral,
         advertisementData: [String: Any],
@@ -1114,9 +1131,7 @@ class BleCentralManagerDelegate: NSObject, CBCentralManagerDelegate {
     
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         // Only handle state restoration if restoreStateIdentifier is set and a callback is registered
-        guard let manager = manager,
-              manager.restoreStateIdentifier != nil,
-              (BleNitroBleManager.globalRestoreStateCallback != nil || manager.restoreStateCallback != nil) else {
+        guard let manager = manager, manager.shouldHandleStateRestoration else {
             return
         }
         manager.handleStateRestoration(dict)
