@@ -1062,6 +1062,35 @@ describe('disconnect on a connect iOS restored still pending', () => {
     expect(mockNative.disconnect).not.toHaveBeenCalled();
   });
 
+  test('a connect taking the request over stays cancellable while Bluetooth is not powered on yet', async () => {
+    let pendingConnect: ConnectCallback | undefined;
+    mockNative.connect.mockImplementation((_id: string, callback: ConnectCallback) => {
+      pendingConnect = callback;
+    });
+    // iOS refuses the first cancel (central not powered on) and leaves the connect pending, then
+    // cancels it on the retry.
+    mockNative.disconnect
+      .mockImplementationOnce((_id: string, callback: DisconnectCallback) => {
+        callback(false, libraryError(BleNitroLibraryErrorCode.BLUETOOTH_UNAVAILABLE, 'Bluetooth is not powered on'));
+      })
+      .mockImplementationOnce((_id: string, callback: DisconnectCallback) => {
+        pendingConnect?.(false, '', libraryError(BleNitroLibraryErrorCode.CONNECTION_CANCELLED, 'Connection cancelled'));
+        callback(true, undefined);
+      });
+    const { manager, restore } = restoringManager(() => {});
+    restore([restoredPeripheral('device-takeover-early', false)]);
+
+    const connecting = manager.connect('device-takeover-early').catch(e => e);
+    await expect(manager.disconnect('device-takeover-early')).rejects.toMatchObject({ code: BleNitroLibraryErrorCode.BLUETOOTH_UNAVAILABLE });
+
+    await expect(manager.disconnect('device-takeover-early')).resolves.toBe('device-takeover-early');
+    await expect(connecting).resolves.toMatchObject({ code: BleNitroLibraryErrorCode.CONNECTION_CANCELLED });
+
+    // Both records are settled: nothing left to cancel.
+    await manager.disconnect('device-takeover-early');
+    expect(mockNative.disconnect).toHaveBeenCalledTimes(2);
+  });
+
   test('a connect that throws synchronously leaves the restored request cancellable', async () => {
     mockNative.connect.mockImplementation(() => {
       throw new Error('native threw');

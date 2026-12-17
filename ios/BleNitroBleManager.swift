@@ -409,6 +409,18 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             return
         }
 
+        // A connect request state restoration handed back still pending can only be cancelled once
+        // the central is powered on: before that CoreBluetooth ignores cancelPeripheralConnection.
+        // willRestoreState runs before centralManagerDidUpdateState, so a disconnect() from
+        // onRestoredState, or one cancelling a connect() that is taking the request over, can get
+        // here first. Fail retryably and change nothing (the record, a pending connect's callback)
+        // instead of reporting a cancel that did not happen. JS keeps its records on this error, so a
+        // retry reaches native again, and the branches below then cancel the request.
+        if restoredPendingConnects.contains(deviceId) && centralManager.state != .poweredOn {
+            callback(false, libraryError(BleNitroLibraryErrorCode.bluetoothUnavailable, "Bluetooth is not powered on"))
+            return
+        }
+
         // connect() calls waiting for a teardown are cancelled by this disconnect().
         if let deferred = deferredConnects.removeValue(forKey: deviceId) {
             let cancelled = libraryError(BleNitroLibraryErrorCode.connectionCancelled, "Connection cancelled")
@@ -439,16 +451,8 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         // like a cancelled pending connect: no didDisconnectPeripheral is guaranteed, and no
         // intentionalDisconnections entry for the same reason. The restored delegate carries no
         // callbacks, so removing it drops nothing.
-        if restoredPendingConnects.contains(deviceId) {
-            // willRestoreState runs before centralManagerDidUpdateState, so a disconnect() from
-            // onRestoredState can arrive before the central is powered on, when CoreBluetooth ignores
-            // the cancel. Keep the record and fail retryably instead of reporting a cancel that did
-            // not happen; JS keeps its record on this error, so a retry reaches native again.
-            guard centralManager.state == .poweredOn else {
-                callback(false, libraryError(BleNitroLibraryErrorCode.bluetoothUnavailable, "Bluetooth is not powered on"))
-                return
-            }
-            restoredPendingConnects.remove(deviceId)
+        // The central is powered on here (checked above).
+        if restoredPendingConnects.remove(deviceId) != nil {
             peripheralDelegates.removeValue(forKey: deviceId)
             centralManager.cancelPeripheralConnection(peripheral)
             callback(true, nil)
