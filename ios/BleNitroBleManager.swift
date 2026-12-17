@@ -36,6 +36,11 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
     // state restoration). connectedPeripherals also holds peripherals that getConnectedDevices()
     // retrieved from the system; those must still be connected locally before use.
     private var locallyConnectedPeripherals: Set<String> = []
+    // Peripherals state restoration handed back with a connect still pending (.connecting): the
+    // system kept a connect request from before the relaunch, which no connect() of this process
+    // owns. disconnect() cancels such a request. A later connect() takes the request over instead;
+    // didConnect / didFailToConnect / didDisconnectPeripheral settle it.
+    private var restoredPendingConnects: Set<String> = []
     // connect() calls that arrived while disconnect() was tearing down an established link of this
     // central. They run once didDisconnectPeripheral has settled that teardown.
     private struct DeferredConnect {
@@ -404,6 +409,18 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             return
         }
 
+        // A connect request state restoration handed back still pending can only be cancelled once
+        // the central is powered on: before that CoreBluetooth ignores cancelPeripheralConnection.
+        // willRestoreState runs before centralManagerDidUpdateState, so a disconnect() from
+        // onRestoredState, or one cancelling a connect() that is taking the request over, can get
+        // here first. Fail retryably and change nothing (the record, a pending connect's callback)
+        // instead of reporting a cancel that did not happen. JS keeps its records on this error, so a
+        // retry reaches native again, and the branches below then cancel the request.
+        if restoredPendingConnects.contains(deviceId) && centralManager.state != .poweredOn {
+            callback(false, libraryError(BleNitroLibraryErrorCode.bluetoothUnavailable, "Bluetooth is not powered on"))
+            return
+        }
+
         // connect() calls waiting for a teardown are cancelled by this disconnect().
         if let deferred = deferredConnects.removeValue(forKey: deviceId) {
             let cancelled = libraryError(BleNitroLibraryErrorCode.connectionCancelled, "Connection cancelled")
@@ -422,8 +439,22 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
             // the next real link loss as intentional.
             delegate.connectionCallback = nil
             peripheralDelegates.removeValue(forKey: deviceId)
+            restoredPendingConnects.remove(deviceId)
             centralManager.cancelPeripheralConnection(peripheral)
             pendingConnect(false, "", libraryError(BleNitroLibraryErrorCode.connectionCancelled, "Connection cancelled"))
+            callback(true, nil)
+            return
+        }
+
+        // Cancel a connect request that state restoration handed back still pending, and that no
+        // connect() of this process has taken over (that case is the branch above). Settle at once,
+        // like a cancelled pending connect: no didDisconnectPeripheral is guaranteed, and no
+        // intentionalDisconnections entry for the same reason. The restored delegate carries no
+        // callbacks, so removing it drops nothing.
+        // The central is powered on here (checked above).
+        if restoredPendingConnects.remove(deviceId) != nil {
+            peripheralDelegates.removeValue(forKey: deviceId)
+            centralManager.cancelPeripheralConnection(peripheral)
             callback(true, nil)
             return
         }
@@ -867,6 +898,10 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
                 if peripheral.state == .connected {
                     connectedPeripherals[deviceId] = peripheral
                     locallyConnectedPeripherals.insert(deviceId)
+                } else if peripheral.state == .connecting {
+                    // A connect request the system kept across the relaunch. Not connected yet, so
+                    // it stays out of connectedPeripherals; disconnect() can still cancel it.
+                    restoredPendingConnects.insert(deviceId)
                 }
                 
                 // Create BLE device for the callback
@@ -941,6 +976,8 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         let deviceId = peripheral.identifier.uuidString
         connectedPeripherals[deviceId] = peripheral
         locallyConnectedPeripherals.insert(deviceId)
+        // A restored pending connect that completes is a link like any other from here on.
+        restoredPendingConnects.remove(deviceId)
 
         if let delegate = peripheralDelegates[deviceId] {
             delegate.connectionCallback?(true, deviceId, nil)
@@ -952,6 +989,7 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         let deviceId = peripheral.identifier.uuidString
         let bleError = error.map { nativeError(from: $0) }
             ?? libraryError(BleNitroLibraryErrorCode.unknown, "Connection failed")
+        restoredPendingConnects.remove(deviceId)
         
         if let delegate = peripheralDelegates[deviceId] {
             delegate.connectionCallback?(false, "", bleError)
@@ -973,6 +1011,7 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         }
         connectedPeripherals.removeValue(forKey: deviceId)
         locallyConnectedPeripherals.remove(deviceId)
+        restoredPendingConnects.remove(deviceId)
 
         // Determine if this was an intentional or interrupted disconnection
         let wasIntentional = intentionalDisconnections.contains(deviceId)

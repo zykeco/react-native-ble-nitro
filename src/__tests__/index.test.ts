@@ -59,7 +59,9 @@ jest.mock('../specs/NativeBleNitroFactory', () => ({
   },
 }));
 
-import { AndroidConnectionPriority, BleNitro, BlePlatformError, BleNitroError, BleTimeoutError, BleNitroLibraryErrorCode, BLE_NITRO_LIBRARY_DOMAIN, type BLENativeError } from '../index';
+import { AndroidConnectionPriority, BleNitro, BleNitroManager, BlePlatformError, BleNitroError, BleTimeoutError, BleNitroLibraryErrorCode, BLE_NITRO_LIBRARY_DOMAIN, type BLEDevice, type BLENativeError } from '../index';
+import BleNitroNativeFactory from '../specs/NativeBleNitroFactory';
+import type { BLEDevice as NativeBLEDevice } from '../specs/NativeBleNitro';
 
 // Get reference to the mocked module
 const mockNative = mockNativeInstance;
@@ -923,6 +925,198 @@ describe('BleNitro', () => {
 
     expect(rejection).toBeInstanceOf(BlePlatformError);
     expect(rejection).toMatchObject(platformError('android.bluetoothLe.scan', 6, 'Scanning too frequently'));
+  });
+});
+
+describe('disconnect on a connect iOS restored still pending', () => {
+  type ConnectCallback = (success: boolean, deviceId: string, error?: BLENativeError) => void;
+  type DisconnectCallback = (success: boolean, error?: BLENativeError) => void;
+  type RestoreCallback = (peripherals: NativeBLEDevice[]) => void;
+
+  const createMock = BleNitroNativeFactory.create as jest.Mock;
+  let saved: { isConnected?: (...args: never[]) => unknown, connect?: (...args: never[]) => unknown, disconnect?: (...args: never[]) => unknown } = {};
+
+  const restoredPeripheral = (id: string, isConnected: boolean): NativeBLEDevice => ({
+    id,
+    name: 'Restored Device',
+    rssi: 0,
+    manufacturerData: { companyIdentifiers: [] },
+    serviceData: { services: [] },
+    serviceUUIDs: [],
+    isConnectable: true,
+    isConnected,
+  });
+
+  // A manager with state restoration, and the restore callback native would call on it.
+  const restoringManager = (onRestoredState?: (peripherals: BLEDevice[]) => void, restoreIdentifier: string | null = 'restore-id') => {
+    const manager = new BleNitroManager({ restoreIdentifier: restoreIdentifier ?? undefined, onRestoredState });
+    const calls = createMock.mock.calls;
+    const restore = calls[calls.length - 1]?.[1] as RestoreCallback;
+    return { manager, restore };
+  };
+
+  beforeEach(() => {
+    saved = {
+      isConnected: mockNative.isConnected.getMockImplementation(),
+      connect: mockNative.connect.getMockImplementation(),
+      disconnect: mockNative.disconnect.getMockImplementation(),
+    };
+    createMock.mockImplementation(() => mockNativeInstance);
+    mockNative.isConnected.mockImplementation(() => false);
+    mockNative.disconnect.mockImplementation((_id: string, callback: DisconnectCallback) => {
+      callback(true, undefined);
+    });
+  });
+
+  afterEach(() => {
+    mockNative.isConnected.mockReset().mockImplementation(saved.isConnected);
+    mockNative.connect.mockReset().mockImplementation(saved.connect);
+    mockNative.disconnect.mockReset().mockImplementation(saved.disconnect);
+  });
+
+  test('calls native for a device restored with a connect pending, once', async () => {
+    const { manager, restore } = restoringManager(() => {});
+    restore([restoredPeripheral('device-restored', false)]);
+
+    await expect(manager.disconnect('device-restored')).resolves.toBe('device-restored');
+    expect(mockNative.disconnect).toHaveBeenCalledWith('device-restored', expect.any(Function));
+
+    // The cancelled request is gone: a second disconnect has nothing left to cancel.
+    await manager.disconnect('device-restored');
+    expect(mockNative.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('resolves and forgets the device when native reports deviceNotConnected', async () => {
+    mockNative.disconnect.mockImplementation((_id: string, callback: DisconnectCallback) => {
+      callback(false, libraryError(BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED, 'Device not connected'));
+    });
+    const { manager, restore } = restoringManager(() => {});
+    restore([restoredPeripheral('device-gone', false)]);
+
+    await expect(manager.disconnect('device-gone')).resolves.toBe('device-gone');
+    await manager.disconnect('device-gone');
+    expect(mockNative.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    // iOS before the central is powered on (a disconnect from onRestoredState can get there first).
+    ['Bluetooth is not powered on yet', BleNitroLibraryErrorCode.BLUETOOTH_UNAVAILABLE, 'Bluetooth is not powered on'],
+    ['native disconnect fails otherwise', BleNitroLibraryErrorCode.NATIVE_EXCEPTION, 'Disconnect error: boom'],
+  ])('keeps the device cancellable when %s', async (_label, code, message) => {
+    mockNative.disconnect.mockImplementationOnce((_id: string, callback: DisconnectCallback) => {
+      callback(false, libraryError(code, message));
+    });
+    const { manager, restore } = restoringManager(() => {});
+    restore([restoredPeripheral('device-retry', false)]);
+
+    await expect(manager.disconnect('device-retry')).rejects.toMatchObject({ code });
+    await expect(manager.disconnect('device-retry')).resolves.toBe('device-retry');
+    expect(mockNative.disconnect).toHaveBeenCalledTimes(2);
+  });
+
+  test('does not track a device restored connected', async () => {
+    const { manager, restore } = restoringManager(() => {});
+    restore([restoredPeripheral('device-was-connected', true)]);
+
+    // It has since dropped (isConnected false): nothing to cancel.
+    await manager.disconnect('device-was-connected');
+    expect(mockNative.disconnect).not.toHaveBeenCalled();
+  });
+
+  test('a disconnect from inside onRestoredState reaches native', async () => {
+    let disconnecting: Promise<string> | undefined;
+    const { manager, restore } = restoringManager((peripherals) => {
+      disconnecting = manager.disconnect(peripherals[0]?.id ?? '');
+    });
+    restore([restoredPeripheral('device-in-callback', false)]);
+
+    await expect(disconnecting).resolves.toBe('device-in-callback');
+    expect(mockNative.disconnect).toHaveBeenCalledWith('device-in-callback', expect.any(Function));
+  });
+
+  test('tracks the device when restored state is buffered for the deprecated onRestoredState()', async () => {
+    const { manager, restore } = restoringManager(undefined);
+    restore([restoredPeripheral('device-buffered', false)]);
+
+    await manager.disconnect('device-buffered');
+    expect(mockNative.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ['resolves', true],
+    ['rejects', false],
+  ])('a connect that %s settles the restored request', async (_label, success) => {
+    mockNative.connect.mockImplementation((id: string, callback: ConnectCallback) => {
+      if (success) {
+        callback(true, id);
+      } else {
+        callback(false, '', libraryError(BleNitroLibraryErrorCode.UNKNOWN, 'Connection failed'));
+      }
+    });
+    const { manager, restore } = restoringManager(() => {});
+    restore([restoredPeripheral('device-taken-over', false)]);
+
+    await manager.connect('device-taken-over').catch(() => undefined);
+    // Connected or failed, the link has since dropped: nothing left to cancel.
+    await manager.disconnect('device-taken-over');
+    expect(mockNative.disconnect).not.toHaveBeenCalled();
+  });
+
+  test('a connect taking the request over stays cancellable while Bluetooth is not powered on yet', async () => {
+    let pendingConnect: ConnectCallback | undefined;
+    mockNative.connect.mockImplementation((_id: string, callback: ConnectCallback) => {
+      pendingConnect = callback;
+    });
+    // iOS refuses the first cancel (central not powered on) and leaves the connect pending, then
+    // cancels it on the retry.
+    mockNative.disconnect
+      .mockImplementationOnce((_id: string, callback: DisconnectCallback) => {
+        callback(false, libraryError(BleNitroLibraryErrorCode.BLUETOOTH_UNAVAILABLE, 'Bluetooth is not powered on'));
+      })
+      .mockImplementationOnce((_id: string, callback: DisconnectCallback) => {
+        pendingConnect?.(false, '', libraryError(BleNitroLibraryErrorCode.CONNECTION_CANCELLED, 'Connection cancelled'));
+        callback(true, undefined);
+      });
+    const { manager, restore } = restoringManager(() => {});
+    restore([restoredPeripheral('device-takeover-early', false)]);
+
+    const connecting = manager.connect('device-takeover-early').catch(e => e);
+    await expect(manager.disconnect('device-takeover-early')).rejects.toMatchObject({ code: BleNitroLibraryErrorCode.BLUETOOTH_UNAVAILABLE });
+
+    await expect(manager.disconnect('device-takeover-early')).resolves.toBe('device-takeover-early');
+    await expect(connecting).resolves.toMatchObject({ code: BleNitroLibraryErrorCode.CONNECTION_CANCELLED });
+
+    // Both records are settled: nothing left to cancel.
+    await manager.disconnect('device-takeover-early');
+    expect(mockNative.disconnect).toHaveBeenCalledTimes(2);
+  });
+
+  test('a connect that throws synchronously leaves the restored request cancellable', async () => {
+    mockNative.connect.mockImplementation(() => {
+      throw new Error('native threw');
+    });
+    const { manager, restore } = restoringManager(() => {});
+    restore([restoredPeripheral('device-connect-throws', false)]);
+
+    await expect(manager.connect('device-connect-throws')).rejects.toThrow('native threw');
+    await manager.disconnect('device-connect-throws');
+    expect(mockNative.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('tracks nothing without a restore identifier', async () => {
+    const { manager, restore } = restoringManager(() => {}, null);
+    restore([restoredPeripheral('device-no-restore', false)]);
+
+    await manager.disconnect('device-no-restore');
+    expect(mockNative.disconnect).not.toHaveBeenCalled();
+  });
+
+  test('is tracked per manager', async () => {
+    const { restore } = restoringManager(() => {});
+    restore([restoredPeripheral('device-other-manager', false)]);
+
+    await BleManager.disconnect('device-other-manager');
+    expect(mockNative.disconnect).not.toHaveBeenCalled();
   });
 });
 
