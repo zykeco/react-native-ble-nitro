@@ -484,7 +484,7 @@ The enum member alone tells you what happened:
 | `SERVICE_NOT_FOUND` (3) | iOS, Android | The connected device has no service with that UUID, or services haven't been discovered yet. Check the UUID or run service discovery; retrying alone won't help. |
 | `CHARACTERISTIC_NOT_FOUND` (4) | iOS, Android | The service has no characteristic with that UUID. Same reaction as above. |
 | `PERMISSION_DENIED` (5) | iOS (scan), Android | A Bluetooth permission is missing. Ask the user to grant it. |
-| `BLUETOOTH_UNAVAILABLE` (6) | iOS (scan), Android | Bluetooth is off or unsupported. Ask the user to turn Bluetooth on. |
+| `BLUETOOTH_UNAVAILABLE` (6) | iOS (scan, cancelling a restored connect), Android | Bluetooth is off or unsupported. Ask the user to turn Bluetooth on. |
 | `CONTEXT_UNAVAILABLE` (7) | Android | No Android `Context` was available yet. Retry once the app has started. |
 | `OPERATION_INITIATION_FAILED` (8) | Android | Android refused to start the GATT operation, usually because another one is in flight. Retry shortly. |
 | `CONNECTION_STATE_NOT_FOUND` (9) | iOS, Android | The device is connected, but the library holds no state for that connection (e.g. it was connected outside this library, or teardown is in progress). Call `connect()` again. |
@@ -683,7 +683,7 @@ const customBleInstance = new BleNitroManager({
 });
 ```
 
-A restored peripheral with `isConnected: false` still has a connect request pending from before the app was relaunched. Call `connect(id)` to take that request over, or `disconnect(id)` on the same manager to cancel it (until one of them settles). Android has no state restoration, so this applies to iOS only.
+A restored peripheral with `isConnected: false` still has a connect request pending from before the app was relaunched. Call `connect(id)` to take that request over, or `disconnect(id)` on the same manager to cancel it (until one of them settles). Before Bluetooth is powered on, that `disconnect(id)` rejects with `BLUETOOTH_UNAVAILABLE` and leaves the request in place; call it again once the state is `PoweredOn`. Android has no state restoration, so this applies to iOS only.
 
 <details>
 <summary><strong>Singleton Restore State before 1.7.0 (<= 1.6.0)</strong></summary>

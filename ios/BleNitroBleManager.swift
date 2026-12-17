@@ -439,7 +439,16 @@ public class BleNitroBleManager: HybridNativeBleNitroSpec {
         // like a cancelled pending connect: no didDisconnectPeripheral is guaranteed, and no
         // intentionalDisconnections entry for the same reason. The restored delegate carries no
         // callbacks, so removing it drops nothing.
-        if restoredPendingConnects.remove(deviceId) != nil {
+        if restoredPendingConnects.contains(deviceId) {
+            // willRestoreState runs before centralManagerDidUpdateState, so a disconnect() from
+            // onRestoredState can arrive before the central is powered on, when CoreBluetooth ignores
+            // the cancel. Keep the record and fail retryably instead of reporting a cancel that did
+            // not happen; JS keeps its record on this error, so a retry reaches native again.
+            guard centralManager.state == .poweredOn else {
+                callback(false, libraryError(BleNitroLibraryErrorCode.bluetoothUnavailable, "Bluetooth is not powered on"))
+                return
+            }
+            restoredPendingConnects.remove(deviceId)
             peripheralDelegates.removeValue(forKey: deviceId)
             centralManager.cancelPeripheralConnection(peripheral)
             callback(true, nil)

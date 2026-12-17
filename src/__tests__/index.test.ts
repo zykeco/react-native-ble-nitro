@@ -998,14 +998,18 @@ describe('disconnect on a connect iOS restored still pending', () => {
     expect(mockNative.disconnect).toHaveBeenCalledTimes(1);
   });
 
-  test('keeps the device cancellable when native disconnect fails', async () => {
+  test.each([
+    // iOS before the central is powered on (a disconnect from onRestoredState can get there first).
+    ['Bluetooth is not powered on yet', BleNitroLibraryErrorCode.BLUETOOTH_UNAVAILABLE, 'Bluetooth is not powered on'],
+    ['native disconnect fails otherwise', BleNitroLibraryErrorCode.NATIVE_EXCEPTION, 'Disconnect error: boom'],
+  ])('keeps the device cancellable when %s', async (_label, code, message) => {
     mockNative.disconnect.mockImplementationOnce((_id: string, callback: DisconnectCallback) => {
-      callback(false, libraryError(BleNitroLibraryErrorCode.NATIVE_EXCEPTION, 'Disconnect error: boom'));
+      callback(false, libraryError(code, message));
     });
     const { manager, restore } = restoringManager(() => {});
     restore([restoredPeripheral('device-retry', false)]);
 
-    await expect(manager.disconnect('device-retry')).rejects.toMatchObject({ code: BleNitroLibraryErrorCode.NATIVE_EXCEPTION });
+    await expect(manager.disconnect('device-retry')).rejects.toMatchObject({ code });
     await expect(manager.disconnect('device-retry')).resolves.toBe('device-retry');
     expect(mockNative.disconnect).toHaveBeenCalledTimes(2);
   });
