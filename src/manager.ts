@@ -199,6 +199,12 @@ export class BleNitroManager {
   // and cancel a pending connect, which isConnected() does not report.
   private _pendingConnects = new Map<string, number>();
 
+  // Devices iOS state restoration reported with a connect still pending (isConnected: false): the
+  // system kept a connect request from before the relaunch that no connect() of this manager
+  // started, so _pendingConnects does not know it. disconnect() reaches native for these too, which
+  // cancels the request. A connect() or disconnect() that settles the device removes it.
+  private _restoredPendingConnects = new Set<string>();
+
   constructor(options?: BleNitroManagerOptions) {
     this._restoredStateCallback = options?.onRestoredState ?? null;
     this._restoreStateIdentifier = options?.restoreIdentifier ?? null;
@@ -208,6 +214,12 @@ export class BleNitroManager {
   private onNativeRestoreStateCallback(peripherals: NativeBLEDevice[]) {
     if (!this._restoreStateIdentifier) return;
     const bleDevices = peripherals.map((peripheral) => convertNativeBleDeviceToBleDevice(peripheral));
+    // Before the callback runs, so a disconnect() from inside it already reaches native.
+    for (const device of bleDevices) {
+      if (!device.isConnected) {
+        this._restoredPendingConnects.add(device.id);
+      }
+    }
     if (this._restoredStateCallback) {
       this._restoredStateCallback(bleDevices);
     } else {
@@ -376,6 +388,9 @@ export class BleNitroManager {
           deviceId,
           (success: boolean, connectedDeviceId: string, error?: BLENativeError) => {
             settle();
+            // Native settled the device's connect, which took over a restored request if there was
+            // one. Not on a synchronous throw below: that leaves a restored request alive.
+            this._restoredPendingConnects.delete(deviceId);
             if (success) {
               resolve(connectedDeviceId);
             } else {
@@ -449,7 +464,9 @@ export class BleNitroManager {
    * Disconnect from a Bluetooth device.
    *
    * Also cancels a `connect()` to this device that is still pending: that connect rejects with
-   * `CONNECTION_CANCELLED`. Resolves at once for a device that is neither connected nor connecting.
+   * `CONNECTION_CANCELLED`. On iOS it also cancels a connect that state restoration reported still
+   * pending (`onRestoredState` with `isConnected: false`). Resolves at once for a device that is
+   * neither connected nor connecting.
    * @param deviceId ID of the device to disconnect from
    * @returns Promise resolving with devices uuid or mac address when disconnected
    */
@@ -458,8 +475,12 @@ export class BleNitroManager {
       // Already disconnected and no connect pending: nothing to do. Native is skipped here because
       // iOS disconnect() on a known but idle peripheral never calls back. A pending connect is not
       // reported by isConnected() (Android reads the system link, iOS records the peripheral only
-      // on didConnect), so it is checked separately.
-      if (!this.isConnected(deviceId) && !this._pendingConnects.has(deviceId)) {
+      // on didConnect), so it is checked separately, and so is a connect iOS restored still pending.
+      if (
+        !this.isConnected(deviceId) &&
+        !this._pendingConnects.has(deviceId) &&
+        !this._restoredPendingConnects.has(deviceId)
+      ) {
         resolve(deviceId);
         return;
       }
@@ -470,6 +491,9 @@ export class BleNitroManager {
           // The device may have disconnected, or its connect failed, after the check above. Native
           // then reports deviceNotConnected, which keeps the "already disconnected resolves" contract.
           if (success || error?.libraryCode === BleNitroLibraryErrorCode.DEVICE_NOT_CONNECTED) {
+            // Native cancelled a restored pending connect, or there was none left. On any other
+            // error the request may still stand, so a retry still reaches native.
+            this._restoredPendingConnects.delete(deviceId);
             resolve(deviceId);
           } else {
             reject(toBleErrorOrUnknown(error, 'disconnect'));

@@ -491,7 +491,7 @@ The enum member alone tells you what happened:
 | `DISCONNECTED_DURING_OPERATION` (10) | Android | The link dropped before service discovery completed. Reconnect and retry. |
 | `DATA_ERROR` (11) | iOS | A read completed, but its value was missing or unreadable. Retry the read. |
 | `NATIVE_EXCEPTION` (12) | Android | The Android Bluetooth stack threw unexpectedly; `message` holds the exception text. |
-| `CONNECTION_CANCELLED` (13) | iOS, Android (native only) | Reserved for a disconnect that cancels a pending connection. The public API doesn't raise it yet: `disconnect()` resolves without cancelling anything while the device isn't connected. |
+| `CONNECTION_CANCELLED` (13) | iOS, Android | `disconnect()` cancelled this `connect()` while it was still pending. Expected after your own cancel or timeout; connect again when you need the device. |
 | `CHARACTERISTIC_NOT_SUPPORTED` (14) | Android | The characteristic supports neither notify nor indicate, so it can't be subscribed to. |
 | `OPERATION_NOT_SUPPORTED` (15) | iOS | The operation isn't available on this platform: `requestBluetoothEnable()` on iOS. |
 | `SERVICES_CHANGED` (16) | iOS | The peripheral changed its services during discovery. Run discovery again. |
@@ -682,6 +682,8 @@ const customBleInstance = new BleNitroManager({
   }
 });
 ```
+
+A restored peripheral with `isConnected: false` still has a connect request pending from before the app was relaunched. Call `connect(id)` to take that request over, or `disconnect(id)` on the same manager to cancel it (until one of them settles). Android has no state restoration, so this applies to iOS only.
 
 <details>
 <summary><strong>Singleton Restore State before 1.7.0 (<= 1.6.0)</strong></summary>
