@@ -95,6 +95,7 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
     )
     private val connectionLock = Any()
     private val gattClients = HashMap<String, GattClient>()
+    private var adapterOffReceiver: BroadcastReceiver? = null
     // connect() calls that arrived while the client was disconnecting; they run after teardown.
     private val deferredConnects = HashMap<String, MutableList<DeferredConnect>>()
     // Deferred connects whose teardown has finished but which have not been replayed yet. Kept
@@ -263,6 +264,50 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
                     stateCallback?.invoke(bleState)
                 }
             }
+        }
+    }
+
+    // Android may drop GATT links on adapter-off without delivering STATE_DISCONNECTED.
+    private fun registerAdapterOffReceiverLocked() {
+        if (adapterOffReceiver != null) return
+        val context = appContext ?: return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                // An OFF broadcast can be delivered after Bluetooth is already back on.
+                if (state != BluetoothAdapter.STATE_OFF || bluetoothAdapter?.isEnabled == true) return
+                val toTearDown = synchronized(connectionLock) {
+                    gattClients.map { (id, client) ->
+                        val status = if (client.phase == GattPhase.DISCONNECTING) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE
+                        client.phase = GattPhase.DISCONNECTING
+                        Triple(id, client.gatt, status)
+                    }
+                }
+                toTearDown.forEach { (id, gatt, status) -> finishTeardown(id, gatt, status) }
+            }
+        }
+        try {
+            val intentFilter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, intentFilter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                context.registerReceiver(receiver, intentFilter)
+            }
+            adapterOffReceiver = receiver
+        } catch (e: Exception) {
+            android.util.Log.w("BleNitro", "Failed to register adapter-off receiver: ${e.message}")
+        }
+    }
+
+    private fun unregisterAdapterOffReceiverIfIdleLocked() {
+        if (gattClients.isNotEmpty()) return
+        val receiver = adapterOffReceiver ?: return
+        adapterOffReceiver = null
+        try {
+            appContext?.unregisterReceiver(receiver)
+        } catch (e: Exception) {
+            android.util.Log.w("BleNitro", "Failed to unregister adapter-off receiver: ${e.message}")
         }
     }
     
@@ -588,6 +633,7 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
      */
     private fun retireClientLocked(deviceId: String, gatt: BluetoothGatt, disconnectFirst: Boolean = false) {
         gattClients.remove(deviceId)
+        unregisterAdapterOffReceiverIfIdleLocked()
         connectedDevices.remove(deviceId)
         clearMtuGateState(deviceId)
         if (disconnectFirst) {
@@ -915,10 +961,21 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
             // discovery keep working; onDisconnect is replaced only when one is passed.
             var resolveNow = false
             var openFailed = false
+            var bluetoothUnavailable = false
+            var staleGatt: BluetoothGatt? = null
+            // Queried before locking: it is a binder call, and GATT callbacks wait on connectionLock.
+            val systemLinkUp = isSystemLinkUp(device)
             synchronized(connectionLock) {
                 val client = gattClients[deviceId]
                 when (client?.phase) {
                     GattPhase.READY -> {
+                        if (!systemLinkUp) {
+                            client.phase = GattPhase.DISCONNECTING
+                            deferredConnects.getOrPut(deviceId) { mutableListOf() }
+                                .add(DeferredConnect(callback, disconnectCallback, autoConnectAndroid))
+                            staleGatt = client.gatt
+                            return@synchronized
+                        }
                         deviceCallbacks.compute(deviceId) { _, existing ->
                             (existing ?: DeviceCallbacks()).apply {
                                 if (disconnectCallback != null) this.disconnectCallback = disconnectCallback
@@ -953,6 +1010,10 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
                             replayingConnects[deviceId] = replaying + DeferredConnect(callback, disconnectCallback, autoConnectAndroid)
                             return@synchronized
                         }
+                        if (!adapter.isEnabled) {
+                            bluetoothUnavailable = true
+                            return@synchronized
+                        }
                         // No client of ours (possibly connected at the system level): open one.
                         // Its state-change callbacks block on connectionLock until it is registered.
                         val gatt = device.connectGatt(context, autoConnectAndroid ?: false, createGattCallback(deviceId))
@@ -965,11 +1026,17 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
                             )
                             gattClients[deviceId] = GattClient(gatt, GattPhase.CONNECTING)
                             connectedDevices[deviceId] = gatt
+                            registerAdapterOffReceiverLocked()
                         }
                     }
                 }
             }
+            staleGatt?.let {
+                finishTeardown(deviceId, it, BluetoothGatt.GATT_FAILURE)
+                return
+            }
             if (resolveNow) callback(true, deviceId, null)
+            if (bluetoothUnavailable) callback(false, deviceId, libraryError(BleNitroLibraryErrorCode.BLUETOOTH_UNAVAILABLE, "Bluetooth is not enabled"))
             if (openFailed) callback(false, deviceId, libraryError(BleNitroLibraryErrorCode.OPERATION_INITIATION_FAILED, "Failed to open GATT client"))
 
         } catch (e: SecurityException) {
@@ -1053,11 +1120,15 @@ class BleNitroBleManager : HybridNativeBleNitroSpec() {
         }
     }
 
+    // System-wide, not per app: "disconnected" means our link is gone, "connected" may be another app's link.
+    private fun isSystemLinkUp(device: BluetoothDevice): Boolean {
+        val manager = appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return false
+        return manager.getConnectionState(device, BluetoothProfile.GATT) == BluetoothProfile.STATE_CONNECTED
+    }
+
     override fun isConnected(deviceId: String): Boolean {
         val gatt = connectedDevices[deviceId] ?: return false
-        val bluetoothManager = appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return false
-        val connectionState = bluetoothManager.getConnectionState(gatt.device, BluetoothProfile.GATT)
-        return connectionState == BluetoothProfile.STATE_CONNECTED
+        return isSystemLinkUp(gatt.device)
     }
 
     override fun requestMTU(deviceId: String, mtu: Double): Double {
